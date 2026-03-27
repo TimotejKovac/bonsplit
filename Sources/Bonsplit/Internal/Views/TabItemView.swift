@@ -173,8 +173,9 @@ struct TabItemView: View {
         )
         .padding(.bottom, isSelected ? 1 : 0)
         .background(tabBackground.saturation(saturation))
+        .clipShape(RoundedRectangle(cornerRadius: TabBarMetrics.tabCornerRadius, style: .continuous))
         .animation(.easeInOut(duration: 0.14), value: showsShortcutHint)
-        .contentShape(Rectangle())
+        .contentShape(RoundedRectangle(cornerRadius: TabBarMetrics.tabCornerRadius, style: .continuous))
         // Middle click to close (macOS convention).
         // Uses an AppKit event monitor so it doesn't interfere with left click selection or drag/reorder.
         .background(MiddleClickMonitorView(onMiddleClick: {
