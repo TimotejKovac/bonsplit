@@ -2,17 +2,231 @@ import SwiftUI
 import AppKit
 import UniformTypeIdentifiers
 
-private struct SelectedTabFramePreferenceKey: PreferenceKey {
-    static let defaultValue: CGRect? = nil
+public enum BonsplitTabBarHitRegionRegistry {
+    private static let lock = NSLock()
+    private static let registeredViews = NSHashTable<NSView>.weakObjects()
 
-    static func reduce(value: inout CGRect?, nextValue: () -> CGRect?) {
-        if let next = nextValue() {
-            value = next
+    static func register(_ view: NSView) {
+        lock.lock()
+        registeredViews.add(view)
+        lock.unlock()
+    }
+
+    static func unregister(_ view: NSView) {
+        lock.lock()
+        registeredViews.remove(view)
+        lock.unlock()
+    }
+
+    private static func snapshot() -> [NSView] {
+        lock.lock()
+        let views = registeredViews.allObjects
+        lock.unlock()
+        return views
+    }
+
+    private static func isVisibleInHierarchy(_ view: NSView) -> Bool {
+        var current: NSView? = view
+        while let candidate = current {
+            guard !candidate.isHidden, candidate.alphaValue > 0 else { return false }
+            current = candidate.superview
+        }
+        return true
+    }
+
+    public static func containsWindowPoint(_ windowPoint: CGPoint, in window: NSWindow) -> Bool {
+        let epsilon = max(0.5, 1.0 / max(1.0, window.backingScaleFactor))
+        for view in snapshot() {
+            guard view.window === window, isVisibleInHierarchy(view) else { continue }
+            let frameInWindow = view.convert(view.bounds, to: nil).insetBy(dx: -epsilon, dy: -epsilon)
+            if frameInWindow.contains(windowPoint) {
+                return true
+            }
+        }
+        return false
+    }
+}
+
+public protocol BonsplitTabItemHitRegionProviding: AnyObject {
+    func containsBonsplitTabItemHit(localPoint: NSPoint) -> Bool
+}
+
+public enum BonsplitTabItemHitRegionRegistry {
+    private static let lock = NSLock()
+    private static let registeredViews = NSHashTable<NSView>.weakObjects()
+
+    static func register(_ view: NSView) {
+        lock.lock()
+        registeredViews.add(view)
+        lock.unlock()
+    }
+
+    static func unregister(_ view: NSView) {
+        lock.lock()
+        registeredViews.remove(view)
+        lock.unlock()
+    }
+
+    private static func snapshot() -> [NSView] {
+        lock.lock()
+        let views = registeredViews.allObjects
+        lock.unlock()
+        return views
+    }
+
+    private static func isVisibleInHierarchy(_ view: NSView) -> Bool {
+        var current: NSView? = view
+        while let candidate = current {
+            guard !candidate.isHidden, candidate.alphaValue > 0 else { return false }
+            current = candidate.superview
+        }
+        return true
+    }
+
+    public static func containsWindowPoint(_ windowPoint: CGPoint, in window: NSWindow) -> Bool {
+        for view in snapshot() {
+            guard view.window === window,
+                  isVisibleInHierarchy(view),
+                  let provider = view as? BonsplitTabItemHitRegionProviding else { continue }
+            let localPoint = view.convert(windowPoint, from: nil)
+            if provider.containsBonsplitTabItemHit(localPoint: localPoint) {
+                return true
+            }
+        }
+        return false
+    }
+}
+
+enum BonsplitTabItemHitTesting {
+    // Hit-test rect is intentionally larger than visual chrome. Do not bump
+    // visible tab padding/width to fix drag affordance; see cmux #4290 / #4433.
+    static let horizontalSlop: CGFloat = 10
+    static let verticalSlop: CGFloat = 6
+
+    static func containsTabLaneHit(
+        localPoint: NSPoint,
+        tabFrames: [CGRect],
+        bounds: NSRect
+    ) -> Bool {
+        guard bounds.insetBy(dx: 0, dy: -verticalSlop).contains(localPoint) else {
+            return false
+        }
+        return tabFrames.contains { frame in
+            localPoint.x >= frame.minX - horizontalSlop
+                && localPoint.x <= frame.maxX + horizontalSlop
+        }
+    }
+}
+
+private struct SplitButtonLaneWidthPreferenceKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
+    }
+}
+
+private struct SplitButtonLaneWidthReader: View {
+    var body: some View {
+        GeometryReader { geometry in
+            Color.clear.preference(
+                key: SplitButtonLaneWidthPreferenceKey.self,
+                value: geometry.size.width
+            )
         }
     }
 }
 
 enum TabBarStyling {
+    struct SplitActionSystemImage: Equatable {
+        let name: String
+        let rotationDegrees: Double
+        let pointSize: CGFloat
+    }
+
+    static let maximumSplitButtonLaneWidthFraction: CGFloat = 0.25
+    static let minimumFullyVisibleSplitButtonCount = 5
+    static let splitButtonScrollFadeWidth: CGFloat = 12
+    static let splitActionButtonReservedWidth: CGFloat = 22
+    static let splitButtonsSpacing: CGFloat = 4
+    static let splitButtonsLeadingPadding: CGFloat = 6
+    static let splitButtonsTrailingPadding: CGFloat = 8
+
+    static var splitButtonsBackdropWidth: CGFloat {
+        splitButtonsBackdropWidth(buttonCount: BonsplitConfiguration.SplitActionButton.defaults.count)
+    }
+
+    static func splitButtonsBackdropWidth(buttonCount: Int) -> CGFloat {
+        guard buttonCount > 0 else { return 0 }
+        return splitButtonsLeadingPadding
+            + splitButtonsTrailingPadding
+            + (CGFloat(buttonCount) * splitActionButtonReservedWidth)
+            + (CGFloat(max(0, buttonCount - 1)) * splitButtonsSpacing)
+    }
+
+    static func minimumVisibleSplitButtonLaneWidth(buttonCount: Int) -> CGFloat {
+        splitButtonsBackdropWidth(
+            buttonCount: min(max(0, buttonCount), minimumFullyVisibleSplitButtonCount)
+        )
+    }
+
+    static func splitActionSystemImage(for name: String) -> SplitActionSystemImage {
+        if NSImage(systemSymbolName: name, accessibilityDescription: nil) != nil {
+            return SplitActionSystemImage(name: name, rotationDegrees: 0, pointSize: 12)
+        }
+        if name == "ellipsis.vertical" {
+            return SplitActionSystemImage(name: "ellipsis", rotationDegrees: 90, pointSize: 10.5)
+        }
+        return SplitActionSystemImage(name: "questionmark.circle", rotationDegrees: 0, pointSize: 12)
+    }
+
+    static func splitButtonBackdropSolidSurfaceWidth(
+        effectSolidWidth: CGFloat,
+        visibleLaneWidth: CGFloat,
+        solidSurfaceWidthAdjustment: CGFloat
+    ) -> CGFloat {
+        let adjustedLaneWidth = max(0, visibleLaneWidth + solidSurfaceWidthAdjustment)
+        return max(max(0, effectSolidWidth), adjustedLaneWidth)
+    }
+
+    static func splitButtonContentOcclusionWidth(
+        visibleLaneWidth: CGFloat,
+        contentOcclusionFraction: CGFloat
+    ) -> CGFloat {
+        max(0, visibleLaneWidth) * min(max(0, contentOcclusionFraction), 1)
+    }
+
+    static func splitButtonScrollAffordances(
+        scrollOffset: CGFloat,
+        contentWidth: CGFloat,
+        viewportWidth: CGFloat
+    ) -> (left: Bool, right: Bool) {
+        let overflowThreshold: CGFloat = 1
+        let maxOffset = max(0, contentWidth - viewportWidth)
+        return (
+            left: scrollOffset > overflowThreshold,
+            right: scrollOffset < maxOffset - overflowThreshold
+        )
+    }
+
+    static func imageDataShouldRenderAsTemplate(_ data: Data) -> Bool {
+        let text = String(decoding: data.prefix(4096), as: UTF8.self)
+        let lowercased = text.lowercased()
+        return lowercased.contains("<svg") && lowercased.contains("currentcolor")
+    }
+
+    static func splitActionButtonImage(from data: Data) -> NSImage? {
+        SplitActionButtonImageCache.shared.image(for: data)
+    }
+
+    static func selectedTabFrame(
+        selectedTabId: UUID?,
+        tabFrames: [UUID: CGRect]
+    ) -> CGRect? {
+        guard let selectedTabId else { return nil }
+        return tabFrames[selectedTabId]
+    }
+
     static func separatorSegments(
         totalWidth: CGFloat,
         gap: ClosedRange<CGFloat>?
@@ -30,22 +244,459 @@ enum TabBarStyling {
         let right = max(0, clampedTotal - normalizedEnd)
         return (left: left, right: right)
     }
+
+    static func trailingTabContentInset(
+        showSplitButtons: Bool,
+        isMinimalMode: Bool,
+        buttonCount: Int = BonsplitConfiguration.SplitActionButton.defaults.count
+    ) -> CGFloat {
+        guard showSplitButtons, buttonCount > 0 else { return 0 }
+
+        // In minimal mode the split buttons fade in on hover as an overlay. Reserving that
+        // width in the scroll content leaves a dead NSClipView strip when the buttons are
+        // hidden, so clicks there never reach the tab-bar chrome.
+        return isMinimalMode ? 0 : splitButtonsBackdropWidth(buttonCount: buttonCount)
+    }
+
+    static func shouldKeepLeadingAligned(
+        contentWidth: CGFloat,
+        containerWidth: CGFloat
+    ) -> Bool {
+        let overflowThreshold: CGFloat = 1
+        return contentWidth <= containerWidth + overflowThreshold
+    }
+
+}
+
+struct TabBarLayout: Equatable {
+    let barHeight: CGFloat
+    let availableWidth: CGFloat
+    let tabContentWidthExcludingSplitButtonLane: CGFloat?
+    let splitButtonCount: Int
+    let splitButtonLaneVisible: Bool
+    let reservesSplitButtonLane: Bool
+    let measuredSplitButtonLaneWidth: CGFloat
+
+    init(
+        tabBarHeight: CGFloat,
+        availableWidth: CGFloat = 0,
+        tabContentWidthExcludingSplitButtonLane: CGFloat? = nil,
+        splitButtonCount: Int,
+        splitButtonLaneVisible: Bool,
+        reservesSplitButtonLane: Bool,
+        measuredSplitButtonLaneWidth: CGFloat = 0
+    ) {
+        self.barHeight = max(1, tabBarHeight)
+        self.availableWidth = max(0, availableWidth)
+        self.tabContentWidthExcludingSplitButtonLane = tabContentWidthExcludingSplitButtonLane.map { max(0, $0) }
+        self.splitButtonCount = max(0, splitButtonCount)
+        self.splitButtonLaneVisible = splitButtonLaneVisible
+        self.reservesSplitButtonLane = reservesSplitButtonLane
+        self.measuredSplitButtonLaneWidth = self.splitButtonCount > 0
+            ? max(0, measuredSplitButtonLaneWidth)
+            : 0
+    }
+
+    var minimumSplitButtonLaneWidth: CGFloat {
+        TabBarStyling.splitButtonsBackdropWidth(buttonCount: splitButtonCount)
+    }
+
+    var fullSplitButtonLaneWidth: CGFloat {
+        max(minimumSplitButtonLaneWidth, measuredSplitButtonLaneWidth)
+    }
+
+    var maximumSplitButtonLaneWidth: CGFloat {
+        guard availableWidth > 0 else { return 0 }
+        let fractionLimit = availableWidth * TabBarStyling.maximumSplitButtonLaneWidthFraction
+        return max(
+            fractionLimit,
+            trailingWhitespaceBeforeSplitButtonLane,
+            TabBarStyling.minimumVisibleSplitButtonLaneWidth(buttonCount: splitButtonCount)
+        )
+    }
+
+    var trailingWhitespaceBeforeSplitButtonLane: CGFloat {
+        guard availableWidth > 0,
+              let tabContentWidthExcludingSplitButtonLane,
+              tabContentWidthExcludingSplitButtonLane > 0 else {
+            return 0
+        }
+        return max(0, availableWidth - tabContentWidthExcludingSplitButtonLane)
+    }
+
+    var visibleSplitButtonLaneWidth: CGFloat {
+        min(fullSplitButtonLaneWidth, maximumSplitButtonLaneWidth)
+    }
+
+    var splitButtonLaneOverflowsViewport: Bool {
+        fullSplitButtonLaneWidth > visibleSplitButtonLaneWidth + 1
+    }
+
+    var trailingTabContentInset: CGFloat {
+        reservesSplitButtonLane ? visibleSplitButtonLaneWidth : 0
+    }
+
+    var splitActionButtonHeight: CGFloat {
+        barHeight
+    }
+
+    func selectedSeparatorGap(
+        selectedTabFrame: CGRect?,
+        totalWidth: CGFloat
+    ) -> ClosedRange<CGFloat>? {
+        guard let selectedTabFrame, totalWidth > 0 else { return nil }
+
+        let minX = min(max(selectedTabFrame.minX, 0), totalWidth)
+        let maxX = min(max(selectedTabFrame.maxX, 0), totalWidth)
+        guard maxX > minX else { return nil }
+        return minX...maxX
+    }
+
+    func selectedIndicatorFrame(
+        selectedTabFrame: CGRect?,
+        totalWidth: CGFloat
+    ) -> CGRect? {
+        guard let gap = selectedSeparatorGap(
+            selectedTabFrame: selectedTabFrame,
+            totalWidth: totalWidth
+        ) else { return nil }
+
+        let minX = gap.lowerBound
+        let maxX = gap.upperBound
+        let width = max(0, maxX - minX - TabBarMetrics.activeIndicatorTrailingInset)
+        guard width > 0 else { return nil }
+
+        return CGRect(
+            x: minX,
+            y: 0,
+            width: width,
+            height: TabBarMetrics.activeIndicatorHeight
+        )
+    }
+}
+
+struct TabBarActionLaneGeometry: Equatable {
+    let buttonViewportWidth: CGFloat
+    let contentFadeWidth: CGFloat
+    let contentOcclusionWidth: CGFloat
+    let backgroundFadeWidth: CGFloat
+    let backgroundSolidWidth: CGFloat
+    let separatorFadeWidth: CGFloat
+    let backgroundFadeRampStartFraction: CGFloat
+
+    init(
+        layout: TabBarLayout,
+        effect: BonsplitConfiguration.Appearance.SplitButtonBackdropEffect,
+        masksTabContent: Bool
+    ) {
+        self.buttonViewportWidth = layout.visibleSplitButtonLaneWidth
+        self.contentFadeWidth = masksTabContent ? effect.contentFadeWidth : 0
+        if masksTabContent {
+            let fractionalOcclusionWidth = TabBarStyling.splitButtonContentOcclusionWidth(
+                visibleLaneWidth: layout.visibleSplitButtonLaneWidth,
+                contentOcclusionFraction: effect.contentOcclusionFraction
+            )
+            self.contentOcclusionWidth = layout.splitButtonLaneOverflowsViewport
+                ? layout.visibleSplitButtonLaneWidth
+                : fractionalOcclusionWidth
+        } else {
+            self.contentOcclusionWidth = 0
+        }
+        self.backgroundFadeWidth = max(0, effect.fadeWidth)
+        let solidSurfaceWidthAdjustment = layout.splitButtonLaneOverflowsViewport
+            ? max(0, effect.solidSurfaceWidthAdjustment)
+            : effect.solidSurfaceWidthAdjustment
+        self.backgroundSolidWidth = TabBarStyling.splitButtonBackdropSolidSurfaceWidth(
+            effectSolidWidth: effect.solidWidth,
+            visibleLaneWidth: layout.visibleSplitButtonLaneWidth,
+            solidSurfaceWidthAdjustment: solidSurfaceWidthAdjustment
+        )
+        let rampStart = min(max(0, effect.fadeRampStartFraction), 0.95)
+        self.backgroundFadeRampStartFraction = rampStart
+        let defaultSeparatorFadeWidth = self.backgroundFadeWidth
+        self.separatorFadeWidth = min(
+            defaultSeparatorFadeWidth,
+            effect.separatorFadeWidth ?? defaultSeparatorFadeWidth
+        )
+    }
+
+    var separatorTotalWidth: CGFloat {
+        separatorFadeWidth + backgroundSolidWidth
+    }
+
+    func backgroundFadeFrame(totalWidth: CGFloat, height: CGFloat) -> CGRect {
+        let width = max(0, backgroundFadeWidth)
+        return CGRect(
+            x: totalWidth - backgroundSolidWidth - width,
+            y: 0,
+            width: width,
+            height: height
+        )
+    }
+
+    func backgroundSolidFrame(totalWidth: CGFloat, height: CGFloat) -> CGRect {
+        let width = max(0, backgroundSolidWidth)
+        return CGRect(
+            x: totalWidth - width,
+            y: 0,
+            width: width,
+            height: height
+        )
+    }
+
+    func separatorFadeFrame(totalWidth: CGFloat, height: CGFloat) -> CGRect {
+        let width = max(0, separatorFadeWidth)
+        return CGRect(
+            x: totalWidth - backgroundSolidWidth - width,
+            y: height - 1,
+            width: width,
+            height: 1
+        )
+    }
+
+    func separatorSolidFrame(totalWidth: CGFloat, height: CGFloat) -> CGRect {
+        let solid = backgroundSolidFrame(totalWidth: totalWidth, height: height)
+        return CGRect(x: solid.minX, y: height - 1, width: solid.width, height: 1)
+    }
+
+    func separatorCoverageFrame(totalWidth: CGFloat, height: CGFloat) -> CGRect {
+        let width = separatorTotalWidth
+        return CGRect(x: totalWidth - width, y: height - 1, width: width, height: 1)
+    }
+
+    func fallbackSeparatorMaskFrame(
+        totalWidth: CGFloat,
+        height: CGFloat,
+        selectedSeparatorGap: ClosedRange<CGFloat>?
+    ) -> CGRect? {
+        guard let selectedSeparatorGap else { return nil }
+        let coverage = separatorCoverageFrame(totalWidth: totalWidth, height: height)
+        let start = max(coverage.minX, selectedSeparatorGap.lowerBound)
+        let end = min(coverage.maxX, selectedSeparatorGap.upperBound)
+        guard end > start else { return nil }
+        return CGRect(x: start, y: height - 1, width: end - start, height: 1)
+    }
+}
+
+struct TabBarChromeSnapshot {
+    let layout: TabBarLayout
+    let actionLaneGeometry: TabBarActionLaneGeometry
+    let barColor: NSColor
+    let actionLaneWidth: CGFloat
+    let paintsActionLaneSurface: Bool
+    let masksTabContentUnderActionLane: Bool
+    let contentFadeWidth: CGFloat
+    let contentOcclusionWidth: CGFloat
+    let actionLaneSeparatorFadeWidth: CGFloat
+    let backdropFadeWidth: CGFloat
+    let backdropSolidWidth: CGFloat
+    let backdropFadeRampStartFraction: CGFloat
+    let backdropLeadingColor: NSColor
+    let backdropTrailingColor: NSColor
+
+    var drawsActionLaneSeparator: Bool {
+        paintsActionLaneSurface || masksTabContentUnderActionLane
+    }
+
+    var backdropVisibleFadeWidth: CGFloat {
+        backdropFadeWidth * (1 - backdropFadeRampStartFraction)
+    }
+
+    var actionLaneSeparatorSolidWidth: CGFloat {
+        actionLaneGeometry.backgroundSolidWidth
+    }
+
+    init(
+        appearance: BonsplitConfiguration.Appearance,
+        layout: TabBarLayout,
+        isFocused: Bool,
+        shouldShowSplitButtons: Bool,
+        fadeColorStyle: Int
+    ) {
+        self.layout = layout
+
+        let baseBarColor = TabBarColors.nsColorBarBackground(for: appearance)
+        self.barColor = appearance.usesSharedBackdrop || isFocused
+            ? baseBarColor
+            : baseBarColor.withAlphaComponent(baseBarColor.alphaComponent * 0.95)
+
+        let effect = Self.splitButtonBackdropEffect(
+            for: appearance,
+            fadeColorStyle: fadeColorStyle
+        )
+        let targetColor = Self.buttonBackdropColor(
+            for: appearance,
+            focused: isFocused,
+            style: effect.style
+        )
+        let colors = Self.splitButtonBackdropColors(
+            from: barColor,
+            to: targetColor,
+            leadingOpacity: effect.leadingOpacity,
+            trailingOpacity: effect.trailingOpacity,
+            usesSharedBackdrop: appearance.usesSharedBackdrop
+        )
+
+        let canUseActionLaneChrome = shouldShowSplitButtons && effect.style != .hidden
+        self.paintsActionLaneSurface = canUseActionLaneChrome
+            && TabBarColors.shouldPaintSplitButtonBackdrop(for: appearance)
+        self.masksTabContentUnderActionLane = canUseActionLaneChrome && effect.masksTabContent
+        let geometry = TabBarActionLaneGeometry(
+            layout: layout,
+            effect: effect,
+            masksTabContent: masksTabContentUnderActionLane
+        )
+        self.actionLaneGeometry = geometry
+        self.actionLaneWidth = geometry.buttonViewportWidth
+        self.contentFadeWidth = geometry.contentFadeWidth
+        self.contentOcclusionWidth = geometry.contentOcclusionWidth
+        self.backdropFadeWidth = geometry.backgroundFadeWidth
+        self.backdropSolidWidth = geometry.backgroundSolidWidth
+        self.backdropFadeRampStartFraction = min(max(0, effect.fadeRampStartFraction), 0.95)
+        self.actionLaneSeparatorFadeWidth = geometry.separatorFadeWidth
+        self.backdropLeadingColor = colors.leading
+        self.backdropTrailingColor = colors.trailing
+    }
+
+    private static func splitButtonBackdropEffect(
+        for appearance: BonsplitConfiguration.Appearance,
+        fadeColorStyle: Int
+    ) -> BonsplitConfiguration.Appearance.SplitButtonBackdropEffect {
+        if let effect = appearance.splitButtonBackdropEffect {
+            return effect
+        }
+        if let style = appearance.splitButtonBackdropStyle {
+            return .init(style: style)
+        }
+        if let debugStyle = BonsplitConfiguration.Appearance.SplitButtonBackdropStyle(rawValue: fadeColorStyle) {
+            return .init(
+                style: debugStyle,
+                fadeWidth: 136,
+                solidWidth: 2,
+                fadeRampStartFraction: 0.80,
+                leadingOpacity: 0,
+                trailingOpacity: 0.80,
+                masksTabContent: false
+            )
+        }
+        return .default
+    }
+
+    private static func buttonBackdropColor(
+        for appearance: BonsplitConfiguration.Appearance,
+        focused: Bool,
+        style: BonsplitConfiguration.Appearance.SplitButtonBackdropStyle
+    ) -> NSColor {
+        if appearance.usesSharedBackdrop {
+            return TabBarColors.nsColorSplitButtonBackdropOccludingSurface(for: appearance)
+        }
+
+        switch style {
+        case .opaquePaneBackground:
+            return TabBarColors.nsColorPaneBackground(for: appearance).withAlphaComponent(1.0)
+        case .opaqueBarBackground:
+            return TabBarColors.nsColorBarBackground(for: appearance).withAlphaComponent(1.0)
+        case .windowBackground:
+            return NSColor.windowBackgroundColor.withAlphaComponent(1.0)
+        case .controlBackground:
+            return NSColor.controlBackgroundColor.withAlphaComponent(1.0)
+        case .precompositedBarBackground:
+            let chrome = TabBarColors.nsColorBarBackground(for: appearance)
+            let winBg = NSColor.windowBackgroundColor
+            guard let fg = chrome.usingColorSpace(.sRGB),
+                  let bk = winBg.usingColorSpace(.sRGB) else {
+                return chrome.withAlphaComponent(1.0)
+            }
+            let a: CGFloat = focused ? fg.alphaComponent : fg.alphaComponent * 0.95
+            let oneMinusA = 1.0 - a
+            let r = fg.redComponent * a + bk.redComponent * oneMinusA
+            let g = fg.greenComponent * a + bk.greenComponent * oneMinusA
+            let b = fg.blueComponent * a + bk.blueComponent * oneMinusA
+            return NSColor(red: r, green: g, blue: b, alpha: 1.0)
+        case .translucentChrome:
+            let backdrop = TabBarColors.nsColorSplitButtonBackdropSurface(for: appearance)
+            let alpha = focused ? backdrop.alphaComponent : backdrop.alphaComponent * 0.95
+            return backdrop.withAlphaComponent(alpha)
+        case .hidden:
+            return .clear
+        case .precompositedPaneBackground:
+            return TabBarColors.nsColorSplitButtonBackdrop(for: appearance, focused: focused)
+        }
+    }
+
+    private static func blendedSurfaceColor(
+        from base: NSColor,
+        to target: NSColor,
+        amount: CGFloat
+    ) -> NSColor {
+        let clampedAmount = min(max(amount, 0), 1)
+        let source = base.usingColorSpace(.sRGB) ?? base
+        let destination = target.usingColorSpace(.sRGB) ?? target
+        let inverse = 1 - clampedAmount
+        return NSColor(
+            red: source.redComponent * inverse + destination.redComponent * clampedAmount,
+            green: source.greenComponent * inverse + destination.greenComponent * clampedAmount,
+            blue: source.blueComponent * inverse + destination.blueComponent * clampedAmount,
+            alpha: source.alphaComponent * inverse + destination.alphaComponent * clampedAmount
+        )
+    }
+
+    private static func splitButtonBackdropColors(
+        from base: NSColor,
+        to target: NSColor,
+        leadingOpacity: CGFloat,
+        trailingOpacity: CGFloat,
+        usesSharedBackdrop: Bool
+    ) -> (leading: NSColor, trailing: NSColor) {
+        if usesSharedBackdrop {
+            return (
+                alphaOnlySurfaceColor(target, opacity: leadingOpacity),
+                alphaOnlySurfaceColor(target, opacity: trailingOpacity)
+            )
+        }
+
+        return (
+            blendedSurfaceColor(from: base, to: target, amount: leadingOpacity),
+            blendedSurfaceColor(from: base, to: target, amount: trailingOpacity)
+        )
+    }
+
+    private static func alphaOnlySurfaceColor(
+        _ color: NSColor,
+        opacity: CGFloat
+    ) -> NSColor {
+        let clampedOpacity = min(max(opacity, 0), 1)
+        guard let source = color.usingColorSpace(.sRGB) else {
+            return color.withAlphaComponent(color.alphaComponent * clampedOpacity)
+        }
+        return NSColor(
+            red: source.redComponent,
+            green: source.greenComponent,
+            blue: source.blueComponent,
+            alpha: source.alphaComponent * clampedOpacity
+        )
+    }
 }
 
 struct TabContextMenuState {
     let isPinned: Bool
     let isUnread: Bool
     let isBrowser: Bool
+    let isAudioMuted: Bool
     let isTerminal: Bool
     let hasCustomTitle: Bool
     let canCloseToLeft: Bool
     let canCloseToRight: Bool
     let canCloseOthers: Bool
+    let canMoveToNewWorkspace: Bool
     let canMoveToLeftPane: Bool
     let canMoveToRightPane: Bool
+    let forkConversationDefaultAction: TabContextAction
     let isZoomed: Bool
+    let isFullWidthTabMode: Bool
     let hasSplits: Bool
     let shortcuts: [TabContextAction: KeyboardShortcut]
+    var canDisconnectRemote: Bool = false
 
     var canMarkAsUnread: Bool {
         !isUnread
@@ -53,6 +704,89 @@ struct TabContextMenuState {
 
     var canMarkAsRead: Bool {
         isUnread
+    }
+
+    init(
+        isPinned: Bool,
+        isUnread: Bool,
+        isBrowser: Bool,
+        isAudioMuted: Bool,
+        isTerminal: Bool,
+        hasCustomTitle: Bool,
+        canCloseToLeft: Bool,
+        canCloseToRight: Bool,
+        canCloseOthers: Bool,
+        canMoveToNewWorkspace: Bool,
+        canMoveToLeftPane: Bool,
+        canMoveToRightPane: Bool,
+        forkConversationDefaultAction: TabContextAction,
+        isZoomed: Bool,
+        isFullWidthTabMode: Bool = false,
+        hasSplits: Bool,
+        shortcuts: [TabContextAction: KeyboardShortcut],
+        canDisconnectRemote: Bool = false
+    ) {
+        self.isPinned = isPinned
+        self.isUnread = isUnread
+        self.isBrowser = isBrowser
+        self.isAudioMuted = isAudioMuted
+        self.isTerminal = isTerminal
+        self.hasCustomTitle = hasCustomTitle
+        self.canCloseToLeft = canCloseToLeft
+        self.canCloseToRight = canCloseToRight
+        self.canCloseOthers = canCloseOthers
+        self.canMoveToNewWorkspace = canMoveToNewWorkspace
+        self.canMoveToLeftPane = canMoveToLeftPane
+        self.canMoveToRightPane = canMoveToRightPane
+        self.forkConversationDefaultAction = forkConversationDefaultAction
+        self.isZoomed = isZoomed
+        self.isFullWidthTabMode = isFullWidthTabMode
+        self.hasSplits = hasSplits
+        self.shortcuts = shortcuts
+        self.canDisconnectRemote = canDisconnectRemote
+    }
+
+    @MainActor
+    init(
+        tab: TabItem,
+        index: Int,
+        pane: PaneState,
+        controller: BonsplitController,
+        splitViewController: SplitViewController
+    ) {
+        let allowsCloseTabs = controller.configuration.allowCloseTabs
+        let leftTabs = pane.tabs.prefix(index)
+        let canCloseToLeft = allowsCloseTabs && leftTabs.contains(where: { !$0.isPinned })
+        let canCloseToRight: Bool
+        if (index + 1) < pane.tabs.count {
+            canCloseToRight = allowsCloseTabs && pane.tabs.suffix(from: index + 1).contains(where: { !$0.isPinned })
+        } else {
+            canCloseToRight = false
+        }
+        let canCloseOthers = allowsCloseTabs
+            && pane.tabs.enumerated().contains { itemIndex, item in
+                itemIndex != index && !item.isPinned
+            }
+        self.init(
+            isPinned: tab.isPinned,
+            isUnread: tab.showsNotificationBadge,
+            isBrowser: tab.kind == "browser",
+            isAudioMuted: tab.isAudioMuted,
+            isTerminal: tab.kind == "terminal",
+            hasCustomTitle: tab.hasCustomTitle,
+            canCloseToLeft: canCloseToLeft,
+            canCloseToRight: canCloseToRight,
+            canCloseOthers: canCloseOthers,
+            canMoveToNewWorkspace: controller.allTabIds.count > 1,
+            canMoveToLeftPane: controller.adjacentPane(to: pane.id, direction: .left) != nil,
+            canMoveToRightPane: controller.adjacentPane(to: pane.id, direction: .right) != nil,
+            forkConversationDefaultAction: controller.tabContextForkConversationDefaultActionProvider?(TabID(id: tab.id), pane.id) ?? .defaultForkConversationDestination,
+            isZoomed: splitViewController.zoomedPaneId == pane.id,
+            isFullWidthTabMode: pane.isFullWidthTabMode,
+            hasSplits: splitViewController.rootNode.allPaneIds.count > 1,
+            shortcuts: controller.contextMenuShortcuts,
+            canDisconnectRemote: controller.tabContextDisconnectRemoteAvailabilityProvider?(TabID(id: tab.id), pane.id) ?? false
+        )
     }
 }
 
@@ -65,159 +799,405 @@ struct TabBarView: View {
     let isFocused: Bool
     var showSplitButtons: Bool = true
 
+    @AppStorage("workspacePresentationMode") private var presentationMode = "standard"
+    @AppStorage("debugFadeColorStyle") private var fadeColorStyle = -1
+    @State private var isHoveringTabBar = false
     @State private var dropTargetIndex: Int?
-    @State private var dropLifecycle: TabDropLifecycle = .idle
     @State private var scrollOffset: CGFloat = 0
     @State private var contentWidth: CGFloat = 0
+    @State private var tabContentWidthExcludingSplitButtonLane: CGFloat?
     @State private var containerWidth: CGFloat = 0
-    @State private var selectedTabFrameInBar: CGRect?
-    @StateObject private var controlKeyMonitor = TabControlShortcutKeyMonitor()
+    @State private var measuredSplitButtonLaneWidth: CGFloat = 0
+    @State private var splitButtonScrollOffset: CGFloat = 0
+    @State private var splitButtonContentWidth: CGFloat = 0
+    @State private var splitButtonViewportWidth: CGFloat = 0
+    @State private var controlKeyMonitor = TabControlShortcutKeyMonitor()
+    @State private var tabItemGeometryRegistry = TabBarItemGeometryRegistry()
 
     private var canScrollLeft: Bool {
         scrollOffset > 1
     }
 
     private var canScrollRight: Bool {
-        contentWidth > containerWidth && scrollOffset < contentWidth - containerWidth - 1
-    }
-
-    /// Whether this tab bar should show full saturation (focused or drag source)
-    private var shouldShowFullSaturation: Bool {
-        isFocused || splitViewController.dragSourcePaneId == pane.id
+        // contentWidth includes the 30pt drop zone after tabs.
+        let tabsWidth = contentWidth - 30
+        guard tabsWidth > containerWidth + 4 else { return false }
+        return scrollOffset < tabsWidth - containerWidth
     }
 
     private var tabBarSaturation: Double {
-        shouldShowFullSaturation ? 1.0 : 0.0
+        isFocused ? 1.0 : 0.0
     }
 
     private var appearance: BonsplitConfiguration.Appearance {
         controller.configuration.appearance
     }
 
+    private var isFullWidthTabMode: Bool {
+        pane.isFullWidthTabMode && !pane.tabs.isEmpty
+    }
+
+    /// Whether tabs should stretch to fill the pane's available tab-bar width.
+    /// Full-width mode uses the same flexible tab item chrome as configured fill mode.
+    private var fillsTabsToWidth: Bool {
+        appearance.tabWidthMode == .fill || isFullWidthTabMode
+    }
+
+    /// Minimum width to impose on the (already trailing-inset-padded) tab row when
+    /// filling, so the horizontal `ScrollView` hands the row the full viewport and
+    /// SwiftUI distributes the slack across the flexible tabs. `nil` in fixed mode
+    /// (and before the container width is known) leaves the historical layout intact.
+    private var fillRowMinWidth: CGFloat? {
+        guard fillsTabsToWidth, containerWidth > 0 else { return nil }
+        return containerWidth
+    }
+
+    private var tabBarHeight: CGFloat {
+        tabBarLayout.barHeight
+    }
+
+    private var tabBarLayout: TabBarLayout {
+        TabBarLayout(
+            tabBarHeight: appearance.tabBarHeight,
+            availableWidth: containerWidth,
+            tabContentWidthExcludingSplitButtonLane: tabContentWidthExcludingSplitButtonLane,
+            splitButtonCount: visibleSplitButtons.count,
+            splitButtonLaneVisible: shouldShowSplitButtons,
+            reservesSplitButtonLane: showSplitButtons && !isMinimalMode,
+            measuredSplitButtonLaneWidth: measuredSplitButtonLaneWidth
+        )
+    }
+
+    private var chromeSnapshot: TabBarChromeSnapshot {
+        TabBarChromeSnapshot(
+            appearance: appearance,
+            layout: tabBarLayout,
+            isFocused: isFocused,
+            shouldShowSplitButtons: shouldShowSplitButtons,
+            fadeColorStyle: fadeColorStyle
+        )
+    }
+
+    private var visibleSplitButtons: [BonsplitConfiguration.SplitActionButton] {
+        guard showSplitButtons else { return [] }
+        return appearance.splitButtons
+    }
+
+    private var shouldRenderSplitButtons: Bool {
+        !visibleSplitButtons.isEmpty
+    }
+
+    private var shouldShowSplitButtons: Bool {
+        shouldRenderSplitButtons && (!isMinimalMode || isHoveringTabBar)
+    }
+
+    private var splitButtonsBackdropWidth: CGFloat {
+        chromeSnapshot.actionLaneWidth
+    }
+
     private var showsControlShortcutHints: Bool {
-        isFocused && controlKeyMonitor.isShortcutHintVisible
+        isFocused && splitViewController.tabShortcutHintsEnabled && controlKeyMonitor.isShortcutHintVisible
+    }
+
+    private var isMinimalMode: Bool {
+        presentationMode == "minimal"
+    }
+
+    private var trailingTabContentInset: CGFloat {
+        tabBarLayout.trailingTabContentInset
+    }
+
+    private var splitButtonScrollCoordinateSpaceName: String {
+        "split-button-scroll-\(pane.id.id.uuidString)"
+    }
+
+    private var splitButtonScrollAffordances: (left: Bool, right: Bool) {
+        TabBarStyling.splitButtonScrollAffordances(
+            scrollOffset: splitButtonScrollOffset,
+            contentWidth: splitButtonContentWidth,
+            viewportWidth: splitButtonViewportWidth
+        )
+    }
+
+    private var selectionChromeMask: TabBarSelectionChromeMask {
+        let fadeWidth: CGFloat = 24
+        let snapshot = chromeSnapshot
+        if snapshot.masksTabContentUnderActionLane {
+            return TabBarSelectionChromeMask(
+                leftFadeWidth: canScrollLeft ? fadeWidth : 0,
+                rightFadeWidth: snapshot.contentFadeWidth,
+                rightOcclusionWidth: snapshot.contentOcclusionWidth,
+                actionLaneSeparatorFadeWidth: snapshot.drawsActionLaneSeparator
+                    ? snapshot.actionLaneGeometry.separatorFadeWidth
+                    : 0,
+                actionLaneSeparatorSolidWidth: snapshot.drawsActionLaneSeparator
+                    ? snapshot.actionLaneGeometry.backgroundSolidWidth
+                    : 0,
+                actionLaneSeparatorFadeRampStartFraction: snapshot.backdropFadeRampStartFraction
+            )
+        }
+        return TabBarSelectionChromeMask(
+            leftFadeWidth: canScrollLeft ? fadeWidth : 0,
+            rightFadeWidth: canScrollRight ? fadeWidth : 0,
+            rightOcclusionWidth: 0,
+            actionLaneSeparatorFadeWidth: snapshot.drawsActionLaneSeparator
+                ? snapshot.actionLaneGeometry.separatorFadeWidth
+                : 0,
+            actionLaneSeparatorSolidWidth: snapshot.drawsActionLaneSeparator
+                ? snapshot.actionLaneGeometry.backgroundSolidWidth
+                : 0,
+            actionLaneSeparatorFadeRampStartFraction: snapshot.backdropFadeRampStartFraction
+        )
+    }
+
+    private var visibleTabEntries: [(index: Int, tab: TabItem)] {
+        if isFullWidthTabMode {
+            let selectedTab = pane.selectedTab ?? pane.tabs.first
+            if let selectedTab,
+               let selectedIndex = pane.tabs.firstIndex(where: { $0.id == selectedTab.id }) {
+                return [(selectedIndex, selectedTab)]
+            }
+        }
+
+        return pane.tabs.enumerated().map { index, tab in
+            (index, tab)
+        }
+    }
+
+    private var tabIds: [UUID] {
+        pane.tabs.map(\.id)
+    }
+
+    @ViewBuilder
+    private var selectionChrome: some View {
+        TabBarSelectionChromeView(
+            selectedTabId: pane.selectedTabId,
+            geometryRegistry: tabItemGeometryRegistry,
+            indicatorColor: TabBarColors.nsColorActiveIndicator(saturation: tabBarSaturation),
+            separatorColor: TabBarColors.nsColorSeparator(for: appearance),
+            mask: selectionChromeMask
+        )
+        .allowsHitTesting(false)
+    }
+
+    @ViewBuilder
+    private var trailingEmptyChromeDragZone: some View {
+        TabBarDragZoneView(
+            hitRegion: .registeredTrailingEmptyChrome(
+                geometryRegistry: tabItemGeometryRegistry,
+                tabIds: tabIds,
+                reservedTrailingWidth: shouldRenderSplitButtons ? splitButtonsBackdropWidth : 0
+            ),
+            isMinimalMode: isMinimalMode,
+            isFocusedPane: isFocused,
+            onSingleClick: focusPaneFromTabBarChrome
+        ) {
+            performNewTerminalSplitButtonAction()
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var dragAndHoverBackground: some View {
+        TabBarDragAndHoverView(
+            isMinimalMode: isMinimalMode,
+            geometryRegistry: tabItemGeometryRegistry,
+            tabIds: tabIds,
+            onBeginTabDrag: { tabId, sourceView, event, draggingFrame, dragImage in
+                guard let tab = pane.tabs.first(where: { $0.id == tabId }) else {
+                    return false
+                }
+                dropTargetIndex = nil
+                return splitViewController.beginNativeTabDrag(
+                    tab,
+                    from: pane.id,
+                    sourceView: sourceView,
+                    event: event,
+                    draggingFrame: draggingFrame,
+                    dragImage: dragImage
+                )
+            },
+            onDoubleClick: {
+                performNewTerminalSplitButtonAction()
+            },
+            onHoverChanged: { updateTabBarHover($0) }
+        )
+    }
+
+    private var tabDropDestination: some View {
+        TabBarDropDestinationView(
+            pane: pane,
+            bonsplitController: controller,
+            splitViewController: splitViewController,
+            geometryRegistry: tabItemGeometryRegistry
+        ) { targetIndex in
+            guard dropTargetIndex != targetIndex else { return }
+            withTransaction(Transaction(animation: nil)) {
+                dropTargetIndex = targetIndex
+            }
+        }
+    }
+
+    private func focusPaneFromTabBarChrome() -> Bool {
+        guard !isFocused else { return false }
+        withTransaction(Transaction(animation: nil)) {
+            controller.focusPane(pane.id)
+        }
+        return true
+    }
+
+    /// The horizontally-scrolling tab row hosted inside the tab strip's `ScrollView`.
+    ///
+    /// Extracted from `body` so the SwiftUI type-checker can resolve the surrounding
+    /// view tree in reasonable time. In fill/full-width mode `tabRowFillMinWidth`
+    /// forces the row to the viewport width so the flexible tabs distribute the slack.
+    @ViewBuilder
+    private var tabScrollContent: some View {
+        HStack(spacing: TabBarMetrics.tabSpacing) {
+            ForEach(visibleTabEntries, id: \.tab.id) { entry in
+                tabItem(for: entry.tab, at: entry.index)
+                    .id(entry.tab.id)
+            }
+
+            if !isFullWidthTabMode {
+                // Unified drop zone after the last tab.
+                dropZoneAfterTabs
+            }
+        }
+        .padding(.horizontal, TabBarMetrics.barPadding)
+        .padding(.trailing, trailingTabContentInset)
+        .tabRowFillMinWidth(fillRowMinWidth)
+        .frame(height: tabBarHeight, alignment: .top)
+        .animation(nil, value: pane.tabs.map(\.id))
+        .background(
+            GeometryReader { contentGeo in
+                Color.clear
+                    .onChange(of: contentGeo.frame(in: .named("tabScroll"))) { _, newFrame in
+                        updateTabScrollContent(frame: newFrame)
+                    }
+                    .onAppear {
+                        let frame = contentGeo.frame(in: .named("tabScroll"))
+                        updateTabScrollContent(frame: frame)
+                    }
+            }
+        )
     }
 
     var body: some View {
         HStack(spacing: 0) {
+            if appearance.tabBarLeadingInset > 0 && controller.internalController.rootNode.allPaneIds.first == pane.id {
+                TabBarDragZoneView(
+                    isMinimalMode: isMinimalMode,
+                    isFocusedPane: isFocused,
+                    onSingleClick: focusPaneFromTabBarChrome
+                ) { return false }
+                    .frame(width: appearance.tabBarLeadingInset)
+            }
             // Scrollable tabs with fade overlays
             GeometryReader { containerGeo in
-                ScrollViewReader { proxy in
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: TabBarMetrics.tabSpacing) {
-                            ForEach(Array(pane.tabs.enumerated()), id: \.element.id) { index, tab in
-                                tabItem(for: tab, at: index)
-                                    .id(tab.id)
-                            }
-
-                            // Unified drop zone after the last tab. This is at least a small hit
-                            // target (so the user can always drop "after the last tab") and it
-                            // supports dropping after the last tab.
-                            dropZoneAfterTabs
-                        }
-                        .padding(.horizontal, TabBarMetrics.barPadding)
-                        // Keep tab insert/remove/reorder instant without suppressing unrelated
-                        // subtree animations (for example, shortcut-hint fades).
-                        .animation(nil, value: pane.tabs.map(\.id))
-                        .background(
-                            GeometryReader { contentGeo in
-                                Color.clear
-                                    .onChange(of: contentGeo.frame(in: .named("tabScroll"))) { _, newFrame in
-                                        scrollOffset = -newFrame.minX
-                                        contentWidth = newFrame.width
-                                    }
-                                    .onAppear {
-                                        let frame = contentGeo.frame(in: .named("tabScroll"))
-                                        scrollOffset = -frame.minX
-                                        contentWidth = frame.width
-                                    }
-                            }
-                        )
-                    }
-                    // When the tab strip is shorter than the visible area, allow dropping in the
-                    // empty trailing space without forcing tabs to stretch.
+                ScrollView(.horizontal, showsIndicators: false) {
+                    tabScrollContent
+                }
+                    // When the tab strip is shorter than the visible area, place a single
+                    // drag zone over both the empty trailing space AND the 30pt inline
+                    // dropZoneAfterTabs (extended leftward by 30pt). The inline zone's
+                    // DragNSView is then visually covered, so all clicks in this region land
+                    // on this overlay's single DragNSView. AppKit tracks `clickCount` per
+                    // view, so without this an unlucky shift in the inline/overlay boundary
+                    // between two clicks would split a double-click into two clickCount=1
+                    // events and the new-tab action would never fire.
                     .overlay(alignment: .trailing) {
                         let trailing = max(0, containerGeo.size.width - contentWidth)
                         if trailing >= 1 {
-                            Color.clear
-                                .frame(width: trailing, height: TabBarMetrics.tabHeight)
-                                .contentShape(Rectangle())
-                                .background(
-                                    EmptyTabBarDoubleClickMonitorView {
-                                        guard splitViewController.isInteractive else { return false }
-                                        controller.requestNewTab(kind: "terminal", inPane: pane.id)
-                                        return true
-                                    }
-                                )
-                                .onDrop(of: [.tabTransfer], delegate: TabDropDelegate(
-                                    targetIndex: pane.tabs.count,
-                                    pane: pane,
-                                    bonsplitController: controller,
-                                    controller: splitViewController,
-                                    dropTargetIndex: $dropTargetIndex,
-                                    dropLifecycle: $dropLifecycle
-                                ))
-                        }
-                    }
-                    .coordinateSpace(name: "tabScroll")
-                    .onAppear {
-                        containerWidth = containerGeo.size.width
-                        if let tabId = pane.selectedTabId {
-                            proxy.scrollTo(tabId, anchor: .center)
-                        }
-                    }
-                    .onChange(of: containerGeo.size.width) { _, newWidth in
-                        containerWidth = newWidth
-                    }
-                    .onChange(of: pane.selectedTabId) { _, newTabId in
-                        if let tabId = newTabId {
-                            // Keep tab selection changes instant; scrolling to the focused tab should
-                            // not animate (avoids feeling like tabs "linger" during drag/drop).
-                            withTransaction(Transaction(animation: nil)) {
-                                proxy.scrollTo(tabId, anchor: .center)
+                            TabBarDragZoneView(
+                                isMinimalMode: isMinimalMode,
+                                isFocusedPane: isFocused,
+                                onSingleClick: focusPaneFromTabBarChrome
+                            ) {
+                                performNewTerminalSplitButtonAction()
                             }
+                            .frame(width: trailing + 30, height: tabBarHeight)
                         }
                     }
+                .coordinateSpace(name: "tabScroll")
+                .onAppear {
+                    containerWidth = containerGeo.size.width
+                    tabItemGeometryRegistry.setTrailingObscuredWidth(trailingTabContentInset)
+                    tabItemGeometryRegistry.revealSelection(pane.selectedTabId)
                 }
-                .frame(height: TabBarMetrics.barHeight)
-                .overlay(fadeOverlays)
-            }
-
-            // Split buttons
-            if showSplitButtons {
-                splitButtons
-                    .saturation(tabBarSaturation)
+                .onChange(of: containerGeo.size.width) { _, newWidth in
+                    containerWidth = newWidth
+                    tabItemGeometryRegistry.viewportLayoutDidChange()
+                }
+                .onChange(of: pane.selectedTabId) { _, newTabId in
+                    tabItemGeometryRegistry.revealSelection(newTabId)
+                }
+                .onChange(of: trailingTabContentInset) { _, newWidth in
+                    tabItemGeometryRegistry.setTrailingObscuredWidth(newWidth)
+                }
+                .frame(height: tabBarHeight)
+                .mask(combinedMask)
             }
         }
-        .frame(height: TabBarMetrics.barHeight)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(height: tabBarHeight)
         .coordinateSpace(name: "tabBar")
-        .contentShape(Rectangle())
-        .background(tabBarBackground)
-        .background(
-            TabBarHostWindowReader { window in
-                controlKeyMonitor.setHostWindow(window)
-            }
-            .frame(width: 0, height: 0)
+        .background(tabBarSurface)
+        .overlay(alignment: .trailing) {
+            splitButtonBackdropChrome
+                .opacity(shouldShowSplitButtons ? 1 : 0)
+                .allowsHitTesting(false)
+                .tabBarButtonAnimationsDisabled()
+        }
+        .overlay(selectionChrome)
+        .overlay(trailingEmptyChromeDragZone)
+        .overlay(alignment: .trailing) {
+            splitButtonChrome
+                .frame(width: splitButtonsBackdropWidth, height: tabBarHeight, alignment: .trailing)
+                .mask {
+                    Rectangle()
+                        .frame(width: splitButtonsBackdropWidth, height: tabBarHeight)
+                }
+                .clipped()
+        }
+        .background(dragAndHoverBackground)
+        .overlay(
+            TabBarHoverTrackingView { updateTabBarHover($0) }
         )
+        .overlay(tabDropDestination)
+        .background {
+            if splitViewController.tabShortcutHintsEnabled {
+                TabBarHostWindowReader { window in
+                    controlKeyMonitor.setHostWindow(window)
+                }
+                .frame(width: 0, height: 0)
+            }
+        }
         // Clear drop state when drag ends elsewhere (cancelled, dropped in another pane, etc.)
-        .onChange(of: splitViewController.draggingTab) { _, newValue in
+        .onChange(of: splitViewController.tabDragSession?.generation) { _, newValue in
 #if DEBUG
             dlog(
                 "tab.dragState pane=\(pane.id.id.uuidString.prefix(5)) " +
-                "draggingTab=\(newValue != nil ? 1 : 0) " +
-                "activeDragTab=\(splitViewController.activeDragTab != nil ? 1 : 0)"
+                "tabDragSession=\(newValue != nil ? 1 : 0)"
             )
 #endif
             if newValue == nil {
                 dropTargetIndex = nil
-                dropLifecycle = .idle
             }
         }
         .onAppear {
-            controlKeyMonitor.start()
+            if splitViewController.tabShortcutHintsEnabled {
+                controlKeyMonitor.start()
+            }
         }
-        .onPreferenceChange(SelectedTabFramePreferenceKey.self) { frame in
-            selectedTabFrameInBar = frame
+        .onChange(of: splitViewController.tabShortcutHintsEnabled) { _, enabled in
+            if enabled {
+                controlKeyMonitor.start()
+            } else {
+                controlKeyMonitor.stop()
+            }
+        }
+        .onPreferenceChange(SplitButtonLaneWidthPreferenceKey.self) { width in
+            measuredSplitButtonLaneWidth = width
         }
         .onDisappear {
             controlKeyMonitor.stop()
@@ -226,20 +1206,48 @@ struct TabBarView: View {
 
     // MARK: - Tab Item
 
+    private func updateTabBarHover(_ hovering: Bool) {
+        withTransaction(Transaction(animation: nil)) {
+            isHoveringTabBar = hovering
+        }
+    }
+
     @ViewBuilder
     private func tabItem(for tab: TabItem, at index: Int) -> some View {
         let contextMenuState = contextMenuState(for: tab, at: index)
         let showsZoomIndicator = splitViewController.zoomedPaneId == pane.id && pane.selectedTabId == tab.id
+        let isImmediatelyBeforeSelected = pane.tabs.indices.contains(index + 1)
+            && pane.tabs[index + 1].id == pane.selectedTabId
         TabItemView(
             tab: tab,
             isSelected: pane.selectedTabId == tab.id,
             showsZoomIndicator: showsZoomIndicator,
             appearance: appearance,
+            fillsWidth: fillsTabsToWidth,
             saturation: tabBarSaturation,
+            trailingSeparatorBottomInset: isImmediatelyBeforeSelected
+                ? TabBarMetrics.selectedTabLeftSeparatorBottomInset
+                : 0,
             controlShortcutDigit: tabControlShortcutDigit(for: index, tabCount: pane.tabs.count),
+            tabShortcutHintsEnabled: splitViewController.tabShortcutHintsEnabled,
+            isFocused: isFocused,
             showsControlShortcutHint: showsControlShortcutHints,
             shortcutModifierSymbol: controlKeyMonitor.shortcutModifierSymbol,
+            allowsClose: controller.configuration.allowCloseTabs,
+            allowsContextMenu: controller.configuration.allowsTabContextMenu,
             contextMenuState: contextMenuState,
+            moveDestinationsProvider: {
+                controller.tabContextMoveDestinationsProvider?(TabID(id: tab.id), pane.id) ?? []
+            },
+            forkConversationAvailabilityProvider: {
+                controller.tabContextForkConversationAvailabilityProvider?(TabID(id: tab.id), pane.id) ?? .hidden
+            },
+            forkConversationAvailabilityRefreshHandler: {
+                await controller.tabContextForkConversationAvailabilityRefreshHandler?(
+                    TabID(id: tab.id),
+                    pane.id
+                )
+            },
             onSelect: {
                 // Tab selection must be instant. Animating this transaction causes the pane
                 // content (often swapped via opacity) to crossfade, which is undesirable for
@@ -252,152 +1260,50 @@ struct TabBarView: View {
                     controller.focusPane(pane.id)
                 }
             },
-            onClose: {
+            onClose: { source in
                 guard !tab.isPinned else { return }
                 // Close should be instant (no fade-out/removal animation).
 #if DEBUG
                 dlog("tab.close pane=\(pane.id.id.uuidString.prefix(5)) tab=\(tab.id.uuidString.prefix(5)) title=\"\(tab.title)\"")
 #endif
                 withTransaction(Transaction(animation: nil)) {
-                    controller.onTabCloseRequest?(TabID(id: tab.id), pane.id)
+                    controller.onTabCloseRequest?(TabID(id: tab.id), pane.id, source)
                     _ = controller.closeTab(TabID(id: tab.id), inPane: pane.id)
                 }
             },
             onZoomToggle: {
-                _ = splitViewController.togglePaneZoom(pane.id)
+                _ = controller.requestTabZoomToggle(for: TabID(id: tab.id), inPane: pane.id)
             },
             onContextAction: { action in
                 controller.requestTabContextAction(action, for: TabID(id: tab.id), inPane: pane.id)
+            },
+            onMoveDestination: { destinationId in
+                controller.requestTabMove(toDestination: destinationId, for: TabID(id: tab.id), inPane: pane.id)
             }
         )
         .background(
-            GeometryReader { geometry in
-                Color.clear.preference(
-                    key: SelectedTabFramePreferenceKey.self,
-                    value: pane.selectedTabId == tab.id
-                        ? geometry.frame(in: .named("tabBar"))
-                        : nil
-                )
-            }
+            TabItemHitRegionView(
+                tabId: tab.id,
+                geometryRegistry: tabItemGeometryRegistry
+            )
         )
-        .onDrag {
-            createItemProvider(for: tab)
-        } preview: {
-            TabDragPreview(tab: tab, appearance: appearance)
-        }
-        .onDrop(of: [.tabTransfer], delegate: TabDropDelegate(
-            targetIndex: index,
-            pane: pane,
-            bonsplitController: controller,
-            controller: splitViewController,
-            dropTargetIndex: $dropTargetIndex,
-            dropLifecycle: $dropLifecycle
-        ))
         .overlay(alignment: .leading) {
             if dropTargetIndex == index {
                 dropIndicator
+                    .accessibilityIdentifier("paneTabBar.dropIndicator")
                     .saturation(tabBarSaturation)
             }
         }
     }
 
     private func contextMenuState(for tab: TabItem, at index: Int) -> TabContextMenuState {
-        let leftTabs = pane.tabs.prefix(index)
-        let canCloseToLeft = leftTabs.contains(where: { !$0.isPinned })
-        let canCloseToRight: Bool
-        if (index + 1) < pane.tabs.count {
-            canCloseToRight = pane.tabs.suffix(from: index + 1).contains(where: { !$0.isPinned })
-        } else {
-            canCloseToRight = false
-        }
-        let canCloseOthers = pane.tabs.enumerated().contains { itemIndex, item in
-            itemIndex != index && !item.isPinned
-        }
         return TabContextMenuState(
-            isPinned: tab.isPinned,
-            isUnread: tab.showsNotificationBadge,
-            isBrowser: tab.kind == "browser",
-            isTerminal: tab.kind == "terminal",
-            hasCustomTitle: tab.hasCustomTitle,
-            canCloseToLeft: canCloseToLeft,
-            canCloseToRight: canCloseToRight,
-            canCloseOthers: canCloseOthers,
-            canMoveToLeftPane: controller.adjacentPane(to: pane.id, direction: .left) != nil,
-            canMoveToRightPane: controller.adjacentPane(to: pane.id, direction: .right) != nil,
-            isZoomed: splitViewController.zoomedPaneId == pane.id,
-            hasSplits: splitViewController.rootNode.allPaneIds.count > 1,
-            shortcuts: controller.contextMenuShortcuts
+            tab: tab,
+            index: index,
+            pane: pane,
+            controller: controller,
+            splitViewController: splitViewController
         )
-    }
-
-    // MARK: - Item Provider
-
-    private func createItemProvider(for tab: TabItem) -> NSItemProvider {
-        #if DEBUG
-        NSLog("[Bonsplit Drag] createItemProvider for tab: \(tab.title)")
-        #endif
-#if DEBUG
-        dlog("tab.dragStart pane=\(pane.id.id.uuidString.prefix(5)) tab=\(tab.id.uuidString.prefix(5)) title=\"\(tab.title)\"")
-#endif
-        // Clear any stale drop indicator from previous incomplete drag
-        dropTargetIndex = nil
-        dropLifecycle = .idle
-
-        // Set drag source for visual feedback (observable) and drop delegates (non-observable).
-        splitViewController.dragGeneration += 1
-        splitViewController.draggingTab = tab
-        splitViewController.dragSourcePaneId = pane.id
-        splitViewController.activeDragTab = tab
-        splitViewController.activeDragSourcePaneId = pane.id
-
-        // Install a one-shot mouse-up monitor to clear stale drag state if the drag is
-        // cancelled (dropped outside any valid target). SwiftUI's onDrag doesn't provide
-        // a drag-cancelled callback, so performDrop never fires and draggingTab stays set,
-        // which disables hit testing on all content views.
-        let controller = splitViewController
-        let dragGen = controller.dragGeneration
-        var monitorRef: Any?
-        monitorRef = NSEvent.addLocalMonitorForEvents(matching: .leftMouseUp) { event in
-            // One-shot: remove ourselves, then clean up stale drag state.
-            if let m = monitorRef {
-                NSEvent.removeMonitor(m)
-                monitorRef = nil
-            }
-            // Use async to avoid mutating @Observable state during event dispatch.
-            DispatchQueue.main.async {
-                guard controller.dragGeneration == dragGen else { return }
-                if controller.draggingTab != nil || controller.activeDragTab != nil {
-#if DEBUG
-                    dlog("tab.dragCancel (stale draggingTab cleared)")
-#endif
-                    controller.draggingTab = nil
-                    controller.dragSourcePaneId = nil
-                    controller.activeDragTab = nil
-                    controller.activeDragSourcePaneId = nil
-                }
-            }
-            return event
-        }
-
-        let transfer = TabTransferData(tab: tab, sourcePaneId: pane.id.id)
-        if let data = try? JSONEncoder().encode(transfer) {
-            let provider = NSItemProvider()
-            provider.registerDataRepresentation(
-                forTypeIdentifier: UTType.tabTransfer.identifier,
-                visibility: .ownProcess
-            ) { completion in
-                completion(data, nil)
-                return nil
-            }
-#if DEBUG
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) {
-                let types = NSPasteboard(name: .drag).types?.map(\.rawValue).joined(separator: ",") ?? "-"
-                dlog("tab.dragPasteboard types=\(types)")
-            }
-#endif
-            return provider
-        }
-        return NSItemProvider()
     }
 
     private func tabControlShortcutDigit(for index: Int, tabCount: Int) -> Int? {
@@ -422,31 +1328,21 @@ struct TabBarView: View {
 
     @ViewBuilder
     private var dropZoneAfterTabs: some View {
-        Rectangle()
-            .fill(Color.clear)
-            .frame(width: 30, height: TabBarMetrics.tabHeight)
-            .contentShape(Rectangle())
-            .background(
-                EmptyTabBarDoubleClickMonitorView {
-                    guard splitViewController.isInteractive else { return false }
-                    controller.requestNewTab(kind: "terminal", inPane: pane.id)
-                    return true
-                }
-            )
-            .onDrop(of: [.tabTransfer], delegate: TabDropDelegate(
-                targetIndex: pane.tabs.count,
-                pane: pane,
-                bonsplitController: controller,
-                controller: splitViewController,
-                dropTargetIndex: $dropTargetIndex,
-                dropLifecycle: $dropLifecycle
-            ))
-            .overlay(alignment: .leading) {
-                if dropTargetIndex == pane.tabs.count {
-                    dropIndicator
-                        .saturation(tabBarSaturation)
-                }
+        TabBarDragZoneView(
+            isMinimalMode: isMinimalMode,
+            isFocusedPane: isFocused,
+            onSingleClick: focusPaneFromTabBarChrome
+        ) {
+            performNewTerminalSplitButtonAction()
+        }
+        .frame(width: 30, height: tabBarHeight)
+        .overlay(alignment: .leading) {
+            if dropTargetIndex == pane.tabs.count {
+                dropIndicator
+                    .accessibilityIdentifier("paneTabBar.dropIndicator")
+                    .saturation(tabBarSaturation)
             }
+        }
     }
 
     // MARK: - Drop Indicator
@@ -462,186 +1358,1334 @@ struct TabBarView: View {
     // MARK: - Split Buttons
 
     @ViewBuilder
-    private var splitButtons: some View {
-        let tooltips = controller.configuration.appearance.splitButtonTooltips
-        HStack(spacing: 2) {
-            Button {
-                controller.requestNewTab(kind: "terminal", inPane: pane.id)
-            } label: {
-                Image(systemName: "terminal")
-                    .font(.system(size: 14.4))
-            }
-            .buttonStyle(SplitActionButtonStyle(appearance: appearance))
-            .safeHelp(tooltips.newTerminal)
-
-            Button {
-                controller.requestNewTab(kind: "browser", inPane: pane.id)
-            } label: {
-                Image(systemName: "globe")
-                    .font(.system(size: 14.4))
-            }
-            .buttonStyle(SplitActionButtonStyle(appearance: appearance))
-            .safeHelp(tooltips.newBrowser)
-
-            Button {
-                // 120fps animation handled by SplitAnimator
-                controller.splitPane(pane.id, orientation: .horizontal)
-            } label: {
-                Image(systemName: "square.split.2x1")
-                    .font(.system(size: 14.4))
-            }
-            .buttonStyle(SplitActionButtonStyle(appearance: appearance))
-            .safeHelp(tooltips.splitRight)
-
-            Button {
-                // 120fps animation handled by SplitAnimator
-                controller.splitPane(pane.id, orientation: .vertical)
-            } label: {
-                Image(systemName: "square.split.1x2")
-                    .font(.system(size: 14.4))
-            }
-            .buttonStyle(SplitActionButtonStyle(appearance: appearance))
-            .safeHelp(tooltips.splitDown)
-        }
-        .padding(.trailing, 8)
-    }
-
-    // MARK: - Fade Overlays
-
-    @ViewBuilder
-    private var fadeOverlays: some View {
-        let fadeWidth: CGFloat = 24
-
-        HStack(spacing: 0) {
-            // Left fade
-            LinearGradient(
-                colors: [
-                    TabBarColors.barBackground(for: appearance),
-                    TabBarColors.barBackground(for: appearance).opacity(0),
-                ],
-                startPoint: .leading,
-                endPoint: .trailing
-            )
-            .frame(width: fadeWidth)
-            .opacity(canScrollLeft ? 1 : 0)
-            .allowsHitTesting(false)
-
-            Spacer()
-
-            // Right fade
-            LinearGradient(
-                colors: [
-                    TabBarColors.barBackground(for: appearance).opacity(0),
-                    TabBarColors.barBackground(for: appearance),
-                ],
-                startPoint: .leading,
-                endPoint: .trailing
-            )
-            .frame(width: fadeWidth)
-            .opacity(canScrollRight ? 1 : 0)
-            .allowsHitTesting(false)
+    private var splitButtonChrome: some View {
+        if shouldRenderSplitButtons {
+            splitButtons
+                .frame(width: splitButtonsBackdropWidth, height: tabBarHeight, alignment: .trailing)
+                .mask {
+                    Rectangle()
+                        .frame(width: splitButtonsBackdropWidth, height: tabBarHeight)
+                }
+                .clipped()
+                .saturation(tabBarSaturation)
+                .opacity(shouldShowSplitButtons ? 1 : 0)
+                .allowsHitTesting(shouldShowSplitButtons)
+                .frame(height: tabBarHeight, alignment: .trailing)
+                .tabBarButtonAnimationsDisabled()
         }
     }
 
-    // MARK: - Background
-
     @ViewBuilder
-    private var tabBarBackground: some View {
-        let barFill = isFocused
-            ? TabBarColors.barBackground(for: appearance)
-            : TabBarColors.barBackground(for: appearance).opacity(0.95)
-
-        Rectangle()
-            .fill(barFill)
-            .overlay(alignment: .bottom) {
-                GeometryReader { geometry in
-                    let separator = TabBarColors.separator(for: appearance)
-                    let gapRange: ClosedRange<CGFloat>? = selectedTabFrameInBar.map { frame in
-                        frame.minX...frame.maxX
-                    }
-                    let segments = TabBarStyling.separatorSegments(
-                        totalWidth: geometry.size.width,
-                        gap: gapRange
-                    )
-
-                    HStack(spacing: 0) {
-                        Rectangle()
-                            .fill(separator)
-                            .frame(width: segments.left, height: 1)
-                        Spacer(minLength: 0)
-                        Rectangle()
-                            .fill(separator)
-                            .frame(width: segments.right, height: 1)
+    private var splitButtonBackdropChrome: some View {
+        let snapshot = chromeSnapshot
+        if snapshot.drawsActionLaneSeparator {
+            GeometryReader { geometry in
+                ZStack(alignment: .topLeading) {
+                    if snapshot.paintsActionLaneSurface {
+                        splitButtonBackdropSurface(snapshot: snapshot, totalWidth: geometry.size.width)
                     }
                 }
-                .frame(height: 1)
+                .frame(width: geometry.size.width, height: tabBarHeight, alignment: .topLeading)
             }
+            .frame(height: tabBarHeight)
+        }
+    }
+
+    @ViewBuilder
+    private func splitButtonBackdropSurface(snapshot: TabBarChromeSnapshot, totalWidth: CGFloat) -> some View {
+        let geometry = snapshot.actionLaneGeometry
+        let fadeFrame = geometry.backgroundFadeFrame(totalWidth: totalWidth, height: tabBarHeight)
+        let solidFrame = geometry.backgroundSolidFrame(totalWidth: totalWidth, height: tabBarHeight)
+        ZStack(alignment: .topLeading) {
+            if fadeFrame.width > 0 {
+                splitButtonBackdropFadeSegment(snapshot: snapshot)
+                    .frame(width: fadeFrame.width, height: fadeFrame.height)
+                    .offset(x: fadeFrame.minX, y: fadeFrame.minY)
+            }
+            if solidFrame.width > 0 {
+                TabBarLayerBackedColor(color: snapshot.backdropTrailingColor)
+                    .frame(width: solidFrame.width, height: solidFrame.height)
+                    .offset(x: solidFrame.minX, y: solidFrame.minY)
+            }
+        }
+        .frame(width: totalWidth, height: tabBarHeight, alignment: .topLeading)
+    }
+
+    @ViewBuilder
+    private func splitButtonBackdropFadeSegment(snapshot: TabBarChromeSnapshot) -> some View {
+        let rampStart = snapshot.backdropFadeRampStartFraction
+        LinearGradient(
+            stops: [
+                .init(color: Color(nsColor: snapshot.backdropLeadingColor), location: 0),
+                .init(color: Color(nsColor: snapshot.backdropLeadingColor), location: rampStart),
+                .init(color: Color(nsColor: snapshot.backdropTrailingColor), location: 1)
+            ],
+            startPoint: .leading,
+            endPoint: .trailing
+        )
+    }
+
+    @ViewBuilder
+    private var splitButtons: some View {
+        let laneWidth = splitButtonsBackdropWidth
+        ZStack(alignment: .trailing) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                splitButtonRow
+                    .fixedSize(horizontal: true, vertical: false)
+                    .frame(minWidth: laneWidth, alignment: .trailing)
+                    .background(SplitButtonLaneWidthReader())
+                    .background(
+                        GeometryReader { contentGeo in
+                            Color.clear
+                                .onChange(
+                                    of: contentGeo.frame(in: .named(splitButtonScrollCoordinateSpaceName))
+                                ) { _, newFrame in
+                                    updateSplitButtonScrollContent(frame: newFrame)
+                                }
+                                .onAppear {
+                                    updateSplitButtonScrollContent(
+                                        frame: contentGeo.frame(in: .named(splitButtonScrollCoordinateSpaceName))
+                                    )
+                                }
+                        }
+                    )
+            }
+            .coordinateSpace(name: splitButtonScrollCoordinateSpaceName)
+            .frame(width: laneWidth, height: tabBarHeight, alignment: .trailing)
+            .background(
+                GeometryReader { viewportGeo in
+                    Color.clear
+                        .onChange(of: viewportGeo.size.width) { _, newWidth in
+                            splitButtonViewportWidth = newWidth
+                        }
+                        .onAppear {
+                            splitButtonViewportWidth = viewportGeo.size.width
+                        }
+                }
+            )
+            .mask(
+                splitButtonScrollMask
+                    .frame(width: laneWidth, height: tabBarHeight)
+            )
+        }
+        .frame(width: laneWidth, height: tabBarHeight, alignment: .trailing)
+        .contentShape(Rectangle())
+        .compositingGroup()
+        .clipped()
+    }
+
+    @ViewBuilder
+    private var splitButtonScrollMask: some View {
+        let affordances = splitButtonScrollAffordances
+        let fadeWidth = TabBarStyling.splitButtonScrollFadeWidth
+        HStack(spacing: 0) {
+            LinearGradient(colors: [.clear, .black], startPoint: .leading, endPoint: .trailing)
+                .frame(width: affordances.left ? fadeWidth : 0, height: tabBarHeight)
+            Rectangle().fill(Color.black)
+                .frame(height: tabBarHeight)
+            LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing)
+                .frame(width: affordances.right ? fadeWidth : 0, height: tabBarHeight)
+        }
+        .frame(height: tabBarHeight)
+    }
+
+    private func updateSplitButtonScrollContent(frame: CGRect) {
+        splitButtonScrollOffset = max(0, -frame.minX)
+        splitButtonContentWidth = frame.width
+    }
+
+    private func updateTabScrollContent(frame: CGRect) {
+        scrollOffset = -frame.minX
+        contentWidth = frame.width
+        tabContentWidthExcludingSplitButtonLane = max(0, frame.width - tabBarLayout.trailingTabContentInset)
+    }
+
+    @ViewBuilder
+    private var splitButtonRow: some View {
+        let tooltips = controller.configuration.appearance.splitButtonTooltips
+        let buttons = visibleSplitButtons
+        HStack(spacing: TabBarStyling.splitButtonsSpacing) {
+            ForEach(buttons.indices, id: \.self) { index in
+                let button = buttons[index]
+                splitActionButton(button, tooltips: tooltips)
+                .accessibilityIdentifier(splitActionButtonAccessibilityIdentifier(button))
+                .safeHelp(splitActionButtonTooltip(button, tooltips: tooltips))
+            }
+        }
+        .padding(.leading, TabBarStyling.splitButtonsLeadingPadding)
+        .padding(.trailing, TabBarStyling.splitButtonsTrailingPadding)
+        .frame(height: tabBarHeight, alignment: .center)
+    }
+
+    @ViewBuilder
+    private func splitActionButton(
+        _ button: BonsplitConfiguration.SplitActionButton,
+        tooltips: BonsplitConfiguration.SplitButtonTooltips
+    ) -> some View {
+        if button.activatesOnMouseDown {
+            splitActionButtonIcon(button.icon)
+                .frame(height: tabBarLayout.splitActionButtonHeight)
+                .contentShape(Rectangle())
+                .foregroundStyle(TabBarColors.splitActionIcon(for: appearance, isPressed: false))
+                .tabBarButtonAnimationsDisabled()
+                .overlay(
+                    SplitActionMouseDownOverlay {
+                        performSplitActionButton(button)
+                    }
+                )
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(splitActionButtonTooltip(button, tooltips: tooltips))
+                .accessibilityAddTraits(.isButton)
+        } else {
+            Button {
+                performSplitActionButton(button)
+            } label: {
+                splitActionButtonIcon(button.icon)
+            }
+            .buttonStyle(SplitActionButtonStyle(appearance: appearance, layout: tabBarLayout))
+        }
+    }
+
+    private func splitActionButtonAccessibilityIdentifier(_ button: BonsplitConfiguration.SplitActionButton) -> String {
+        switch button.action {
+        case .newTerminal:
+            return "paneTabBarControl.newTerminal"
+        case .newBrowser:
+            return "paneTabBarControl.newBrowser"
+        case .splitRight:
+            return "paneTabBarControl.splitRight"
+        case .splitDown:
+            return "paneTabBarControl.splitDown"
+        case .custom(let identifier):
+            return "paneTabBarControl.custom.\(identifier)"
+        }
+    }
+
+    /// Scale factor of the configured tab title font relative to the default,
+    /// so the trailing split / new-tab control icons grow and shrink together
+    /// with the tab title text instead of staying pinned at their default size.
+    private var controlIconFontScale: CGFloat {
+        max(0.1, appearance.tabTitleFontSize / TabBarMetrics.titleFontSize)
+    }
+
+    @ViewBuilder
+    private func splitActionButtonIcon(_ icon: BonsplitConfiguration.SplitActionButton.Icon) -> some View {
+        let scale = controlIconFontScale
+        switch icon {
+        case .systemImage(let name):
+            // Per-action glyph mapping (size/rotation) composed with the tab
+            // title font scale so action icons keep tracking the title size.
+            let image = TabBarStyling.splitActionSystemImage(for: name)
+            Image(systemName: image.name)
+                .font(.system(size: image.pointSize * scale))
+                .rotationEffect(.degrees(image.rotationDegrees))
+        case .emoji(let value, let emojiScale):
+            Text(value)
+                .font(.system(size: emojiIconFontSize(scale: emojiScale) * scale))
+                .lineLimit(1)
+                .minimumScaleFactor(0.5)
+        case .imageData(let data):
+            if let image = splitActionButtonImage(from: data) {
+                Image(nsImage: image)
+                    .renderingMode(image.isTemplate ? .template : .original)
+                    .resizable()
+                    .interpolation(.high)
+                    .scaledToFit()
+                    .frame(width: 14 * scale, height: 14 * scale)
+            } else {
+                Image(systemName: "questionmark.circle")
+                    .font(.system(size: 12 * scale))
+            }
+        }
+    }
+
+    private func emojiIconFontSize(scale: Double) -> CGFloat {
+        let safeScale: CGFloat
+        if scale.isFinite, scale > 0 {
+            safeScale = CGFloat(scale)
+        } else {
+            safeScale = 1
+        }
+        return 13 * safeScale
+    }
+
+    private func splitActionButtonImage(from data: Data) -> NSImage? {
+        TabBarStyling.splitActionButtonImage(from: data)
+    }
+
+    private func splitActionButtonTooltip(
+        _ button: BonsplitConfiguration.SplitActionButton,
+        tooltips: BonsplitConfiguration.SplitButtonTooltips
+    ) -> String {
+        if let tooltip = button.tooltip?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !tooltip.isEmpty {
+            return tooltip
+        }
+
+        switch button.action {
+        case .newTerminal:
+            return tooltips.newTerminal
+        case .newBrowser:
+            return tooltips.newBrowser
+        case .splitRight:
+            return tooltips.splitRight
+        case .splitDown:
+            return tooltips.splitDown
+        case .custom(let identifier):
+            return identifier
+        }
+    }
+
+    private func performSplitActionButton(_ button: BonsplitConfiguration.SplitActionButton) {
+        guard splitViewController.isInteractive else { return }
+
+        switch button.action {
+        case .newTerminal:
+            controller.requestNewTab(kind: "terminal", inPane: pane.id)
+        case .newBrowser:
+            controller.requestNewTab(kind: "browser", inPane: pane.id)
+        case .splitRight:
+            // 120fps animation handled by SplitAnimator
+            controller.splitPane(pane.id, orientation: .horizontal)
+        case .splitDown:
+            // 120fps animation handled by SplitAnimator
+            controller.splitPane(pane.id, orientation: .vertical)
+        case .custom(let identifier):
+            controller.requestCustomAction(identifier, inPane: pane.id)
+        }
+    }
+
+    private func performNewTerminalSplitButtonAction() -> Bool {
+        guard splitViewController.isInteractive else { return false }
+        guard let button = visibleSplitButtons.first(where: { $0.action == .newTerminal }) else {
+            return false
+        }
+        performSplitActionButton(button)
+        return true
+    }
+
+
+    // MARK: - Combined Mask (scroll fades + button area)
+    //
+    // The split-button backdrop is responsible for occluding content under the controls.
+    // When enabled, tab content fades out before the backdrop ramp starts. This keeps the
+    // transparent start of the backdrop fade from blending over bright tab text/icons.
+
+    @ViewBuilder
+    private var combinedMask: some View {
+        let fadeWidth: CGFloat = 24
+        let snapshot = chromeSnapshot
+        HStack(spacing: 0) {
+            // Left scroll fade
+            LinearGradient(colors: [.clear, .black], startPoint: .leading, endPoint: .trailing)
+                .frame(width: canScrollLeft ? fadeWidth : 0, height: tabBarHeight)
+
+            // Visible content area (always opaque so hit testing reaches the tabs)
+            Rectangle().fill(Color.black)
+                .frame(height: tabBarHeight)
+
+            if snapshot.masksTabContentUnderActionLane {
+                LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing)
+                    .frame(width: snapshot.contentFadeWidth, height: tabBarHeight)
+                // Action-lane content is always fully removed from the tab layer.
+                // Backdrop softness belongs to the foreground chrome snapshot, not the mask width.
+                Color.clear
+                    .frame(width: snapshot.contentOcclusionWidth, height: tabBarHeight)
+            } else {
+                // Right scroll fade only when scroll content actually overflows.
+                LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing)
+                    .frame(width: canScrollRight ? fadeWidth : 0, height: tabBarHeight)
+            }
+        }
+        .frame(height: tabBarHeight)
+    }
+
+    // MARK: - Chrome
+
+    @ViewBuilder
+    private var tabBarSurface: some View {
+        TabBarLayerBackedColor(color: chromeSnapshot.barColor)
+            .frame(maxWidth: .infinity)
+            .frame(height: tabBarHeight)
+    }
+
+}
+
+private struct TabBarLayerBackedColor: NSViewRepresentable {
+    let color: NSColor
+
+    func makeNSView(context _: Context) -> NSView {
+        let view = View()
+        view.setColor(color)
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context _: Context) {
+        (nsView as? View)?.setColor(color)
+    }
+
+    private final class View: NSView {
+        override init(frame frameRect: NSRect) {
+            super.init(frame: frameRect)
+            setup()
+        }
+
+        required init?(coder: NSCoder) {
+            super.init(coder: coder)
+            setup()
+        }
+
+        override var isOpaque: Bool { false }
+
+        override func hitTest(_ point: NSPoint) -> NSView? {
+            nil
+        }
+
+        private func setup() {
+            wantsLayer = true
+            layer?.masksToBounds = true
+            layer?.isOpaque = false
+        }
+
+        func setColor(_ color: NSColor) {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer?.backgroundColor = color.cgColor
+            layer?.isOpaque = color.alphaComponent >= 1
+            CATransaction.commit()
+        }
+    }
+}
+
+private final class SplitActionButtonImageCache {
+    static let shared = SplitActionButtonImageCache()
+
+    private let images = NSCache<NSData, NSImage>()
+    private let invalidImageData = NSCache<NSData, NSNumber>()
+
+    private init() {
+        images.countLimit = 128
+        images.totalCostLimit = 8 * 1024 * 1024
+        invalidImageData.countLimit = 256
+        invalidImageData.totalCostLimit = 512 * 1024
+    }
+
+    func image(for data: Data) -> NSImage? {
+        let key = data as NSData
+        if let image = images.object(forKey: key) {
+            return image
+        }
+        if invalidImageData.object(forKey: key) != nil {
+            return nil
+        }
+
+        guard let image = NSImage(data: data) else {
+            invalidImageData.setObject(
+                NSNumber(value: true),
+                forKey: key,
+                cost: max(1, min(data.count, 1024))
+            )
+            return nil
+        }
+        image.isTemplate = TabBarStyling.imageDataShouldRenderAsTemplate(data)
+
+        images.setObject(image, forKey: key, cost: max(1, data.count))
+        return image
     }
 }
 
 private struct SplitActionButtonStyle: ButtonStyle {
     let appearance: BonsplitConfiguration.Appearance
+    let layout: TabBarLayout
 
     @State private var isHovered = false
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
+            .frame(height: layout.splitActionButtonHeight)
+            .contentShape(Rectangle())
             .foregroundStyle(TabBarColors.splitActionIcon(for: appearance, isPressed: configuration.isPressed))
-            .padding(2)
+            // Crucible fork: hover backdrop on the split-action buttons. Drawn with a
+            // negative inset so it never changes the button's laid-out size (the lane
+            // width is precomputed from TabBarStyling constants).
             .background(
                 RoundedRectangle(cornerRadius: 4, style: .continuous)
                     .fill(isHovered ? Color.primary.opacity(0.1) : Color.clear)
+                    .padding(-2)
             )
             .onHover { hovering in
-                isHovered = hovering
+                withTransaction(Transaction(animation: nil)) {
+                    isHovered = hovering
+                }
             }
+            .opacity(configuration.isPressed ? 0.72 : 1.0)
+            .tabBarButtonAnimationsDisabled()
     }
 }
 
-private struct EmptyTabBarDoubleClickMonitorView: NSViewRepresentable {
-    let onDoubleClick: () -> Bool
+private struct SplitActionMouseDownOverlay: NSViewRepresentable {
+    let onMouseDown: () -> Void
 
-    final class Coordinator {
-        var onDoubleClick: (() -> Bool)?
-        weak var view: NSView?
-        var monitor: Any?
-
-        deinit {
-            if let monitor {
-                NSEvent.removeMonitor(monitor)
-            }
-        }
-    }
-
-    func makeCoordinator() -> Coordinator { Coordinator() }
-
-    func makeNSView(context: Context) -> NSView {
-        let view = NSView(frame: .zero)
-        view.wantsLayer = true
-        view.layer?.backgroundColor = NSColor.clear.cgColor
-
-        context.coordinator.view = view
-        context.coordinator.onDoubleClick = onDoubleClick
-
-        let coordinator = context.coordinator
-        coordinator.monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown]) { [weak coordinator] event in
-            guard event.clickCount >= 2 else { return event }
-            guard let coordinator, let view = coordinator.view, let window = view.window else { return event }
-            guard event.window === window else { return event }
-
-            let point = view.convert(event.locationInWindow, from: nil)
-            guard view.bounds.contains(point) else { return event }
-
-            guard coordinator.onDoubleClick?() == true else { return event }
-            return nil
-        }
-
+    func makeNSView(context: Context) -> SplitActionMouseDownNSView {
+        let view = SplitActionMouseDownNSView()
+        view.onMouseDown = onMouseDown
         return view
     }
 
-    func updateNSView(_ nsView: NSView, context: Context) {
-        context.coordinator.view = nsView
-        context.coordinator.onDoubleClick = onDoubleClick
+    func updateNSView(_ nsView: SplitActionMouseDownNSView, context: Context) {
+        nsView.onMouseDown = onMouseDown
+    }
+}
+
+private final class SplitActionMouseDownNSView: NSView {
+    var onMouseDown: (() -> Void)?
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        true
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        onMouseDown?()
+    }
+}
+
+private struct TabBarHoverTrackingView: NSViewRepresentable {
+    let onHoverChanged: (Bool) -> Void
+
+    func makeNSView(context: Context) -> HoverNSView {
+        let view = HoverNSView()
+        view.onHoverChanged = onHoverChanged
+        return view
+    }
+
+    func updateNSView(_ nsView: HoverNSView, context: Context) {
+        nsView.onHoverChanged = onHoverChanged
+    }
+
+    final class HoverNSView: NSView {
+        var onHoverChanged: ((Bool) -> Void)?
+        private var trackingArea: NSTrackingArea?
+        private var localMouseMonitor: Any?
+        private var isHovering = false
+
+        deinit {
+            removeLocalMouseMonitor()
+        }
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let window {
+                window.acceptsMouseMovedEvents = true
+                installLocalMouseMonitorIfNeeded()
+                updateHoverFromCurrentMouseLocation()
+            } else {
+                removeLocalMouseMonitor()
+                emitHoverChanged(false)
+            }
+        }
+
+        override func updateTrackingAreas() {
+            super.updateTrackingAreas()
+            if let trackingArea {
+                removeTrackingArea(trackingArea)
+            }
+            let area = NSTrackingArea(
+                rect: bounds,
+                options: [.mouseEnteredAndExited, .mouseMoved, .activeInActiveApp, .inVisibleRect],
+                owner: self
+            )
+            addTrackingArea(area)
+            trackingArea = area
+        }
+
+        override func mouseEntered(with event: NSEvent) {
+            updateHover(from: event)
+        }
+
+        override func mouseExited(with event: NSEvent) {
+            updateHover(from: event)
+        }
+
+        override func mouseMoved(with event: NSEvent) {
+            updateHover(from: event)
+        }
+
+        private func installLocalMouseMonitorIfNeeded() {
+            guard localMouseMonitor == nil else { return }
+            localMouseMonitor = NSEvent.addLocalMonitorForEvents(
+                matching: [.mouseMoved, .mouseEntered, .mouseExited, .leftMouseDown, .leftMouseDragged]
+            ) { [weak self] event in
+                self?.updateHover(from: event)
+                return event
+            }
+        }
+
+        private func removeLocalMouseMonitor() {
+            if let localMouseMonitor {
+                NSEvent.removeMonitor(localMouseMonitor)
+                self.localMouseMonitor = nil
+            }
+        }
+
+        private func updateHover(from event: NSEvent) {
+            guard let window else {
+                emitHoverChanged(false)
+                return
+            }
+            guard event.window == nil || event.window === window else {
+                emitHoverChanged(false)
+                return
+            }
+
+            let pointInWindow = event.window === window
+                ? event.locationInWindow
+                : window.mouseLocationOutsideOfEventStream
+            let pointInView = convert(pointInWindow, from: nil)
+            emitHoverChanged(bounds.insetBy(dx: -1, dy: -1).contains(pointInView))
+        }
+
+        private func updateHoverFromCurrentMouseLocation() {
+            guard let window else {
+                emitHoverChanged(false)
+                return
+            }
+            let pointInView = convert(window.mouseLocationOutsideOfEventStream, from: nil)
+            emitHoverChanged(bounds.insetBy(dx: -1, dy: -1).contains(pointInView))
+        }
+
+        private func emitHoverChanged(_ newValue: Bool) {
+            guard isHovering != newValue else { return }
+            isHovering = newValue
+            onHoverChanged?(newValue)
+        }
+    }
+}
+
+/// Background view that provides window dragging from empty space, hover
+/// tracking, and one geometry-routed tab-drag source monitor. The monitor does
+/// not replace normal click dispatch; it starts an AppKit session when a drag
+/// crosses the reorder threshold and forwards that event so SwiftUI can cancel
+/// the pending tab press.
+struct TabBarDragAndHoverView: NSViewRepresentable {
+    typealias BeginTabDrag = @MainActor (
+        _ tabId: UUID,
+        _ sourceView: NSView,
+        _ dragEvent: NSEvent,
+        _ draggingFrame: NSRect,
+        _ dragImage: NSImage
+    ) -> Bool
+
+    let isMinimalMode: Bool
+    let geometryRegistry: TabBarItemGeometryRegistry
+    let tabIds: [UUID]
+    let onBeginTabDrag: BeginTabDrag
+    let onDoubleClick: () -> Bool
+    let onHoverChanged: (Bool) -> Void
+
+    func makeNSView(context: Context) -> TabBarBackgroundNSView {
+        let view = TabBarBackgroundNSView()
+        view.isMinimalMode = isMinimalMode
+        view.geometryRegistry = geometryRegistry
+        view.tabIds = tabIds
+        view.onBeginTabDrag = onBeginTabDrag
+        view.onDoubleClick = onDoubleClick
+        view.onHoverChanged = onHoverChanged
+        return view
+    }
+
+    func updateNSView(_ nsView: TabBarBackgroundNSView, context: Context) {
+        nsView.isMinimalMode = isMinimalMode
+        nsView.geometryRegistry = geometryRegistry
+        nsView.tabIds = tabIds
+        nsView.onBeginTabDrag = onBeginTabDrag
+        nsView.onDoubleClick = onDoubleClick
+        nsView.onHoverChanged = onHoverChanged
+    }
+
+    final class TabBarBackgroundNSView: NSView, BonsplitTabItemHitRegionProviding {
+        private struct PendingTabDrag {
+            let tabId: UUID
+            let startPoint: NSPoint
+            let frame: NSRect
+        }
+
+        var isMinimalMode = false
+        nonisolated(unsafe) var tabIds: [UUID] = []
+        weak var geometryRegistry: TabBarItemGeometryRegistry?
+        var onBeginTabDrag: BeginTabDrag?
+        var onDoubleClick: (() -> Bool)?
+        var onHoverChanged: ((Bool) -> Void)?
+        private var hoverTrackingArea: NSTrackingArea?
+        private var windowDidBecomeKeyObserver: NSObjectProtocol?
+        private var windowDidResignKeyObserver: NSObjectProtocol?
+        private var localMouseMonitor: Any?
+        private var isHovering = false
+        private var pendingTabDrag: PendingTabDrag?
+        private let tabDragThresholdSquared: CGFloat = 16
+
+        override var mouseDownCanMoveWindow: Bool { false }
+
+        deinit {
+            removeLocalMouseMonitor()
+            removeWindowObservers()
+            BonsplitTabBarHitRegionRegistry.unregister(self)
+            BonsplitTabItemHitRegionRegistry.unregister(self)
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            BonsplitTabBarHitRegionRegistry.unregister(self)
+            BonsplitTabItemHitRegionRegistry.unregister(self)
+            removeWindowObservers()
+            if let window {
+                window.acceptsMouseMovedEvents = true
+                BonsplitTabBarHitRegionRegistry.register(self)
+                BonsplitTabItemHitRegionRegistry.register(self)
+                installWindowObservers()
+                installLocalMouseMonitorIfNeeded()
+                syncHoverStateToCurrentMouseLocation()
+            } else {
+                removeLocalMouseMonitor()
+                pendingTabDrag = nil
+                emitHoverChanged(false)
+            }
+        }
+
+        override func viewDidMoveToSuperview() {
+            super.viewDidMoveToSuperview()
+            if superview == nil {
+                BonsplitTabBarHitRegionRegistry.unregister(self)
+                BonsplitTabItemHitRegionRegistry.unregister(self)
+            }
+        }
+
+        nonisolated func containsBonsplitTabItemHit(localPoint: NSPoint) -> Bool {
+            MainActor.assumeIsolated {
+                let frames = geometryRegistry?.frames(for: tabIds, in: self).values.map { $0 } ?? []
+                return BonsplitTabItemHitTesting.containsTabLaneHit(
+                    localPoint: localPoint,
+                    tabFrames: frames,
+                    bounds: bounds
+                )
+            }
+        }
+
+        override func updateTrackingAreas() {
+            super.updateTrackingAreas()
+            if let existing = hoverTrackingArea {
+                removeTrackingArea(existing)
+            }
+            let area = NSTrackingArea(
+                rect: bounds,
+                options: [.mouseEnteredAndExited, .mouseMoved, .activeInActiveApp, .inVisibleRect],
+                owner: self
+            )
+            addTrackingArea(area)
+            hoverTrackingArea = area
+        }
+
+        override func mouseEntered(with event: NSEvent) {
+            emitHoverChanged(true)
+        }
+
+        override func mouseExited(with event: NSEvent) {
+            emitHoverChanged(false)
+        }
+
+        override func mouseMoved(with event: NSEvent) {
+            updateHover(from: event)
+        }
+
+        override func mouseDown(with event: NSEvent) {
+#if DEBUG
+            dlog("tab.bar.bg.mouseDown isMinimal=\(isMinimalMode ? 1 : 0) clickCount=\(event.clickCount)")
+#endif
+            guard let window else {
+                super.mouseDown(with: event)
+                return
+            }
+            if containsBonsplitTabItemHit(localPoint: convert(event.locationInWindow, from: nil)) {
+#if DEBUG
+                dlog("tab.bar.bg.mouseDown skipped reason=tabItem")
+#endif
+                super.mouseDown(with: event)
+                return
+            }
+            if event.clickCount >= 2 {
+                if isMinimalMode {
+                    let action = UserDefaults.standard.persistentDomain(forName: UserDefaults.globalDomain)?["AppleActionOnDoubleClick"] as? String
+                    switch action {
+                    case "Minimize": window.miniaturize(nil)
+                    default: window.zoom(nil)
+                    }
+                    return
+                }
+                if onDoubleClick?() == true {
+                    return
+                }
+            }
+            guard isMinimalMode else {
+                super.mouseDown(with: event)
+                return
+            }
+            let wasMovable = window.isMovable
+            window.isMovable = true
+            window.performDrag(with: event)
+            window.isMovable = wasMovable
+        }
+
+        func syncHoverStateToCurrentMouseLocation() {
+            guard let window else {
+                emitHoverChanged(false)
+                return
+            }
+            let point = convert(window.mouseLocationOutsideOfEventStream, from: nil)
+            emitHoverChanged(bounds.contains(point))
+        }
+
+        private func installLocalMouseMonitorIfNeeded() {
+            guard localMouseMonitor == nil else { return }
+            localMouseMonitor = NSEvent.addLocalMonitorForEvents(
+                matching: [
+                    .mouseMoved,
+                    .mouseEntered,
+                    .mouseExited,
+                    .leftMouseDown,
+                    .leftMouseDragged,
+                    .leftMouseUp,
+                ]
+            ) { [weak self] event in
+                guard let self else { return event }
+                updateHover(from: event)
+                return handleTabDragEvent(event)
+            }
+        }
+
+        private func removeLocalMouseMonitor() {
+            if let localMouseMonitor {
+                NSEvent.removeMonitor(localMouseMonitor)
+                self.localMouseMonitor = nil
+            }
+            pendingTabDrag = nil
+        }
+
+        func handleTabDragEvent(_ event: NSEvent) -> NSEvent? {
+            switch event.type {
+            case .leftMouseDown:
+                trackTabMouseDown(event)
+                return event
+            case .leftMouseDragged:
+                return handleTabMouseDragged(event)
+            case .leftMouseUp:
+                pendingTabDrag = nil
+                return event
+            default:
+                return event
+            }
+        }
+
+        private func trackTabMouseDown(_ event: NSEvent) {
+            pendingTabDrag = nil
+            // Accept any clickCount: AppKit keeps counting presses that land
+            // near the same point inside the double-click interval, so the
+            // common "click to select, then drag" flow arrives as clickCount 2.
+            // A stationary double-click is unaffected because the drag only
+            // begins once the pointer crosses the movement threshold.
+            guard !event.modifierFlags.contains(.control),
+                  let window,
+                  event.windowNumber == window.windowNumber else {
+                return
+            }
+            let point = convert(event.locationInWindow, from: nil)
+            let frames = geometryRegistry?.frames(for: tabIds, in: self) ?? [:]
+            guard bounds.contains(point),
+                  !Self.isNativeInteraction(at: event.locationInWindow, in: window),
+                  let tabId = tabIds.first(where: { frames[$0]?.contains(point) == true }),
+                  let frame = frames[tabId] else {
+                return
+            }
+            pendingTabDrag = PendingTabDrag(
+                tabId: tabId,
+                startPoint: point,
+                frame: frame
+            )
+        }
+
+        private func handleTabMouseDragged(_ event: NSEvent) -> NSEvent? {
+            guard let pendingTabDrag,
+                  let window,
+                  event.windowNumber == window.windowNumber else {
+                self.pendingTabDrag = nil
+                return event
+            }
+            let point = convert(event.locationInWindow, from: nil)
+            let deltaX = point.x - pendingTabDrag.startPoint.x
+            let deltaY = point.y - pendingTabDrag.startPoint.y
+            guard (deltaX * deltaX) + (deltaY * deltaY) >= tabDragThresholdSquared else {
+                return event
+            }
+            self.pendingTabDrag = nil
+
+            // Focus/hover can reveal an accessory or scroll the strip between
+            // the press and the threshold event. Refresh the source frame so
+            // AppKit's item and the destination's geometry snapshot agree at
+            // the moment the session starts.
+            let draggingFrame = geometryRegistry?.frame(for: pendingTabDrag.tabId, in: self)
+                ?? pendingTabDrag.frame
+            guard let dragImage = dragImage(for: draggingFrame),
+                  let onBeginTabDrag else {
+                return event
+            }
+            _ = onBeginTabDrag(
+                pendingTabDrag.tabId,
+                self,
+                event,
+                draggingFrame,
+                dragImage
+            )
+            // SwiftUI already received the mouse-down. Forward the threshold-
+            // crossing move so its pending tap/press fails before AppKit owns
+            // the native drag session and terminal mouse-up.
+            return event
+        }
+
+        private func dragImage(for frame: NSRect) -> NSImage? {
+            guard frame.width > 0,
+                  frame.height > 0,
+                  let contentView = window?.contentView else {
+                return nil
+            }
+            let contentFrame = convert(frame, to: contentView)
+            guard let representation = contentView.bitmapImageRepForCachingDisplay(in: contentFrame) else {
+                return nil
+            }
+            contentView.cacheDisplay(in: contentFrame, to: representation)
+            let image = NSImage(size: frame.size)
+            image.addRepresentation(representation)
+            return image
+        }
+
+        /// Returns whether the pointer is over a native control that owns its
+        /// own gesture. SwiftUI renders static tab titles through AppKit text
+        /// controls too; treating every ``NSControl`` as interactive therefore
+        /// made drag arming depend on title width and renderer details. Only
+        /// controls that can actually consume the press veto the tab source.
+        private static func isNativeInteraction(
+            at windowPoint: NSPoint,
+            in window: NSWindow
+        ) -> Bool {
+            guard let contentView = window.contentView else { return false }
+            let contentPoint = contentView.convert(windowPoint, from: nil)
+            guard var candidate = contentView.hitTest(contentPoint) else { return false }
+            while true {
+                if let button = candidate as? NSButton, button.isEnabled {
+                    return true
+                }
+                if let textField = candidate as? NSTextField, textField.isEditable {
+                    return true
+                }
+                if let textView = candidate as? NSTextView, textView.isEditable {
+                    return true
+                }
+                if let control = candidate as? NSControl,
+                   control.isEnabled,
+                   control.target != nil,
+                   control.action != nil {
+                    return true
+                }
+                guard let parent = candidate.superview else { return false }
+                candidate = parent
+            }
+        }
+
+        private func updateHover(from event: NSEvent) {
+            guard let window else {
+                emitHoverChanged(false)
+                return
+            }
+            guard event.window == nil || event.window === window else {
+                emitHoverChanged(false)
+                return
+            }
+
+            let pointInWindow = event.window === window
+                ? event.locationInWindow
+                : window.mouseLocationOutsideOfEventStream
+            let pointInView = convert(pointInWindow, from: nil)
+            emitHoverChanged(bounds.insetBy(dx: -1, dy: -1).contains(pointInView))
+        }
+
+        private func emitHoverChanged(_ newValue: Bool) {
+            guard isHovering != newValue else { return }
+            isHovering = newValue
+            onHoverChanged?(newValue)
+        }
+
+        private func installWindowObservers() {
+            guard let window else { return }
+            windowDidBecomeKeyObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.didBecomeKeyNotification,
+                object: window,
+                queue: .main
+            ) { [weak self] _ in
+                self?.syncHoverStateToCurrentMouseLocation()
+            }
+            windowDidResignKeyObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.didResignKeyNotification,
+                object: window,
+                queue: .main
+            ) { [weak self] _ in
+                self?.syncHoverStateToCurrentMouseLocation()
+            }
+        }
+
+        private func removeWindowObservers() {
+            if let windowDidBecomeKeyObserver {
+                NotificationCenter.default.removeObserver(windowDidBecomeKeyObserver)
+                self.windowDidBecomeKeyObserver = nil
+            }
+            if let windowDidResignKeyObserver {
+                NotificationCenter.default.removeObserver(windowDidResignKeyObserver)
+                self.windowDidResignKeyObserver = nil
+            }
+        }
+    }
+}
+
+struct TabBarDragZoneView: NSViewRepresentable {
+    enum HitRegion {
+        case entireBounds
+        case trailingEmptyChrome(tabFrames: [CGRect], reservedTrailingWidth: CGFloat)
+        case registeredTrailingEmptyChrome(
+            geometryRegistry: TabBarItemGeometryRegistry,
+            tabIds: [UUID],
+            reservedTrailingWidth: CGFloat
+        )
+    }
+
+    var hitRegion: HitRegion = .entireBounds
+    let isMinimalMode: Bool
+    let isFocusedPane: Bool
+    let onSingleClick: () -> Bool
+    let onDoubleClick: () -> Bool
+
+    func makeNSView(context: Context) -> DragNSView {
+        let view = DragNSView()
+        view.hitRegion = hitRegion
+        view.isMinimalMode = isMinimalMode
+        view.isFocusedPane = isFocusedPane
+        view.onSingleClick = onSingleClick
+        view.onDoubleClick = onDoubleClick
+        view.wantsLayer = true
+        view.layer?.backgroundColor = NSColor.clear.cgColor
+        return view
+    }
+
+    func updateNSView(_ nsView: DragNSView, context: Context) {
+        nsView.hitRegion = hitRegion
+        nsView.isMinimalMode = isMinimalMode
+        nsView.isFocusedPane = isFocusedPane
+        nsView.onSingleClick = onSingleClick
+        nsView.onDoubleClick = onDoubleClick
+    }
+
+    final class DragNSView: NSView, TabBarItemGeometryObserving {
+        var hitRegion = HitRegion.entireBounds {
+            didSet {
+                unregisterGeometryObserver(from: oldValue)
+                registerGeometryObserver(from: hitRegion)
+                invalidateWindowDragCursorRects()
+            }
+        }
+        var hitTestEventTypeOverride: NSEvent.EventType?
+        var isMinimalMode = false {
+            didSet { invalidateWindowDragCursorRects() }
+        }
+        var isFocusedPane = false
+        var onSingleClick: (() -> Bool)?
+        var onDoubleClick: (() -> Bool)?
+        var performWindowDrag: ((NSEvent) -> Bool)?
+        private var pendingWindowDragEvent: NSEvent?
+        private var pendingWindowDragStart: NSPoint?
+
+        private static let windowDragStartDistanceSquared: CGFloat = 16
+
+        deinit {
+            unregisterGeometryObserver(from: hitRegion)
+        }
+
+        // Must stay false so AppKit does not intercept mouseUp as part of its
+        // own window-drag tracking. When AppKit steals mouseUp from the first
+        // click, the second click of a double-click is registered as a fresh
+        // clickCount=1 instead of 2, making new-tab double-clicks flaky. We
+        // still support window dragging via the custom mouseDragged →
+        // window.performDrag flow below. See `NonDraggableHostingView` in
+        // SplitNodeView.swift for the same class of bug on pane tab clicks.
+        override var mouseDownCanMoveWindow: Bool { false }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            invalidateWindowDragCursorRects()
+        }
+
+        override func layout() {
+            super.layout()
+            invalidateWindowDragCursorRects()
+        }
+
+        func tabBarItemGeometryDidChange() {
+            invalidateWindowDragCursorRects()
+        }
+
+        override func resetCursorRects() {
+            super.resetCursorRects()
+            for rect in windowDragCursorRectsForCurrentState() {
+                addCursorRect(rect, cursor: .openHand)
+            }
+        }
+
+        override func hitTest(_ point: NSPoint) -> NSView? {
+            guard shouldCaptureHit(at: point) else { return nil }
+            return self
+        }
+
+        override func mouseDown(with event: NSEvent) {
+#if DEBUG
+            let point = convert(event.locationInWindow, from: nil)
+            dlog(
+                "tab.bar.dragZone.mouseDown isMinimal=\(isMinimalMode ? 1 : 0) " +
+                "focused=\(isFocusedPane ? 1 : 0) clickCount=\(event.clickCount) " +
+                "point=\(point.x.rounded()),\(point.y.rounded()) " +
+                "bounds=\(bounds.width.rounded())x\(bounds.height.rounded())"
+            )
+#endif
+            guard let window = self.window else {
+                super.mouseDown(with: event)
+                return
+            }
+
+            if !isMinimalMode {
+                clearPendingWindowDrag()
+                if event.clickCount == 1 {
+                    if !isFocusedPane, onSingleClick?() == true {
+#if DEBUG
+                        dlog("tab.bar.dragZone.focusPane")
+#endif
+                    } else {
+#if DEBUG
+                        dlog("tab.bar.dragZone.click skipped reason=standardSingleClick clickCount=\(event.clickCount)")
+#endif
+                    }
+                    return
+                }
+                if event.clickCount >= 2 {
+                    if onDoubleClick?() == true {
+#if DEBUG
+                        dlog("tab.bar.dragZone.doubleClick action=newTab")
+#endif
+                        return
+                    }
+                }
+#if DEBUG
+                dlog("tab.bar.dragZone.click skipped reason=standardUnhandledClick clickCount=\(event.clickCount)")
+#endif
+                return
+            }
+
+            if event.clickCount >= 2 {
+                clearPendingWindowDrag()
+#if DEBUG
+                dlog("tab.bar.dragZone.doubleClick action=titlebar")
+#endif
+                performTitlebarDoubleClickAction(in: window)
+                return
+            }
+
+            if !isFocusedPane, onSingleClick?() == true {
+                clearPendingWindowDrag()
+#if DEBUG
+                dlog("tab.bar.dragZone.focusPane")
+#endif
+                return
+            }
+
+            pendingWindowDragEvent = event
+            pendingWindowDragStart = event.locationInWindow
+        }
+
+        private func shouldCaptureHit(at point: NSPoint) -> Bool {
+            guard bounds.contains(point) else { return false }
+            if let window,
+               BonsplitTabItemHitRegionRegistry.containsWindowPoint(convert(point, to: nil), in: window) {
+#if DEBUG
+                dlog(
+                    "tab.bar.dragZone.hitTest capture=false reason=registeredTabItem " +
+                    "point=\(point.x.rounded()),\(point.y.rounded())"
+                )
+#endif
+                return false
+            }
+            switch hitRegion {
+            case .entireBounds:
+                return true
+            case .trailingEmptyChrome(let tabFrames, let reservedTrailingWidth):
+                guard isMouseDownOrDragCandidate else { return false }
+                return shouldCaptureTrailingEmptyChrome(
+                    at: point,
+                    tabFrames: tabFrames,
+                    reservedTrailingWidth: reservedTrailingWidth
+                )
+            case .registeredTrailingEmptyChrome(let geometryRegistry, let tabIds, let reservedTrailingWidth):
+                guard isMouseDownOrDragCandidate else { return false }
+                return shouldCaptureTrailingEmptyChrome(
+                    at: point,
+                    tabFrames: geometryRegistry.frames(for: tabIds, in: self).values.map { $0 },
+                    reservedTrailingWidth: reservedTrailingWidth
+                )
+            }
+        }
+
+        private func shouldCaptureTrailingEmptyChrome(
+            at point: NSPoint,
+            tabFrames: [CGRect],
+            reservedTrailingWidth: CGFloat
+        ) -> Bool {
+            let trailingLimit = bounds.maxX - max(0, reservedTrailingWidth)
+            guard point.x < trailingLimit else { return false }
+            let paddedFrames = tabFrames.map {
+                $0.insetBy(dx: -BonsplitTabItemHitTesting.horizontalSlop, dy: -2)
+            }
+            guard !paddedFrames.contains(where: { $0.contains(point) }) else { return false }
+            let startX = paddedFrames.map(\.maxX).max() ?? bounds.minX
+            return point.x >= startX
+        }
+
+        func windowDragCursorRectsForCurrentState() -> [NSRect] {
+            guard isMinimalMode, !bounds.isEmpty else { return [] }
+
+            switch hitRegion {
+            case .entireBounds:
+                return [bounds]
+            case .trailingEmptyChrome(let tabFrames, let reservedTrailingWidth):
+                return trailingEmptyChromeCursorRects(
+                    tabFrames: tabFrames,
+                    reservedTrailingWidth: reservedTrailingWidth
+                )
+            case .registeredTrailingEmptyChrome(let geometryRegistry, let tabIds, let reservedTrailingWidth):
+                return trailingEmptyChromeCursorRects(
+                    tabFrames: geometryRegistry.frames(for: tabIds, in: self).values.map { $0 },
+                    reservedTrailingWidth: reservedTrailingWidth
+                )
+            }
+        }
+
+        private func trailingEmptyChromeCursorRects(
+            tabFrames: [CGRect],
+            reservedTrailingWidth: CGFloat
+        ) -> [NSRect] {
+            let trailingLimit = bounds.maxX - max(0, reservedTrailingWidth)
+            guard trailingLimit > bounds.minX else { return [] }
+
+            let paddedFrames = tabFrames.map {
+                $0.insetBy(dx: -BonsplitTabItemHitTesting.horizontalSlop, dy: -2)
+            }
+            let startX = max(bounds.minX, paddedFrames.map(\.maxX).max() ?? bounds.minX)
+            guard trailingLimit > startX else { return [] }
+
+            return [
+                NSRect(
+                    x: startX,
+                    y: bounds.minY,
+                    width: trailingLimit - startX,
+                    height: bounds.height
+                )
+            ]
+        }
+
+        private func invalidateWindowDragCursorRects() {
+            guard let window else { return }
+            window.invalidateCursorRects(for: self)
+        }
+
+        private func registerGeometryObserver(from hitRegion: HitRegion) {
+            guard case .registeredTrailingEmptyChrome(let registry, _, _) = hitRegion else { return }
+            registry.registerObserver(self)
+        }
+
+        private func unregisterGeometryObserver(from hitRegion: HitRegion) {
+            guard case .registeredTrailingEmptyChrome(let registry, _, _) = hitRegion else { return }
+            registry.unregisterObserver(self)
+        }
+
+        private var isMouseDownOrDragCandidate: Bool {
+            switch hitTestEventTypeOverride ?? NSApp.currentEvent?.type {
+            case .leftMouseDown, .leftMouseDragged, .leftMouseUp:
+                return true
+            default:
+                return false
+            }
+        }
+
+        override func mouseDragged(with event: NSEvent) {
+            guard isMinimalMode,
+                  let window,
+                  let pendingEvent = pendingWindowDragEvent,
+                  let start = pendingWindowDragStart else {
+                super.mouseDragged(with: event)
+                return
+            }
+
+            let dx = event.locationInWindow.x - start.x
+            let dy = event.locationInWindow.y - start.y
+            guard dx * dx + dy * dy >= Self.windowDragStartDistanceSquared else {
+                return
+            }
+
+#if DEBUG
+            dlog(
+                "tab.bar.dragZone.dragStart " +
+                "dx=\(dx.rounded()) dy=\(dy.rounded())"
+            )
+#endif
+            clearPendingWindowDrag()
+            startWindowDrag(with: pendingEvent, in: window)
+        }
+
+        override func mouseUp(with event: NSEvent) {
+            clearPendingWindowDrag()
+            super.mouseUp(with: event)
+        }
+
+        private func clearPendingWindowDrag() {
+            pendingWindowDragEvent = nil
+            pendingWindowDragStart = nil
+        }
+
+        private func startWindowDrag(with event: NSEvent, in window: NSWindow) {
+            if let performWindowDrag, performWindowDrag(event) {
+#if DEBUG
+                dlog("tab.bar.dragZone.dragStart action=testHook")
+#endif
+                return
+            }
+            let wasMovable = window.isMovable
+            window.isMovable = true
+            defer { window.isMovable = wasMovable }
+            window.performDrag(with: event)
+#if DEBUG
+            dlog("tab.bar.dragZone.dragStart action=windowPerformDrag")
+#endif
+        }
+
+        private func performTitlebarDoubleClickAction(in window: NSWindow) {
+            let action = UserDefaults.standard.persistentDomain(forName: UserDefaults.globalDomain)?["AppleActionOnDoubleClick"] as? String
+            switch action {
+            case "Minimize": window.miniaturize(nil)
+            default: window.zoom(nil)
+            }
+        }
     }
 }
 
@@ -712,7 +2756,9 @@ struct TabControlShortcutModifier: Equatable {
 enum TabControlShortcutHintPolicy {
     static let intentionalHoldDelay: TimeInterval = 0.30
     static let showHintsOnCommandHoldKey = "shortcutHintShowOnCommandHold"
+    static let showHintsOnControlHoldKey = "shortcutHintShowOnControlHold"
     static let defaultShowHintsOnCommandHold = true
+    static let defaultShowHintsOnControlHold = true
 
     static func showHintsOnCommandHoldEnabled(defaults: UserDefaults = .standard) -> Bool {
         guard defaults.object(forKey: showHintsOnCommandHoldKey) != nil else {
@@ -721,15 +2767,39 @@ enum TabControlShortcutHintPolicy {
         return defaults.bool(forKey: showHintsOnCommandHoldKey)
     }
 
+    static func showHintsOnControlHoldEnabled(defaults: UserDefaults = .standard) -> Bool {
+        guard defaults.object(forKey: showHintsOnControlHoldKey) != nil else {
+            return defaultShowHintsOnControlHold
+        }
+        return defaults.bool(forKey: showHintsOnControlHoldKey)
+    }
+
+    static func configuredShortcutModifierSymbol(defaults: UserDefaults = .standard) -> String {
+        TabControlShortcutSettings.surfaceByNumberShortcut(defaults: defaults).modifierSymbol
+    }
+
+    private static func triggerAllowsHintReveal(
+        for modifierFlags: NSEvent.ModifierFlags,
+        defaults: UserDefaults = .standard
+    ) -> Bool {
+        let flags = modifierFlags.intersection(.deviceIndependentFlagsMask)
+            .subtracting([.numericPad, .function, .capsLock])
+        switch flags {
+        case [.command]:
+            return showHintsOnCommandHoldEnabled(defaults: defaults)
+        case [.control]:
+            return showHintsOnControlHoldEnabled(defaults: defaults)
+        default:
+            return false
+        }
+    }
+
     static func hintModifier(
         for modifierFlags: NSEvent.ModifierFlags,
         defaults: UserDefaults = .standard
     ) -> TabControlShortcutModifier? {
-        guard showHintsOnCommandHoldEnabled(defaults: defaults) else { return nil }
-        let flags = modifierFlags.intersection(.deviceIndependentFlagsMask)
-            .subtracting([.numericPad, .function, .capsLock])
+        guard triggerAllowsHintReveal(for: modifierFlags, defaults: defaults) else { return nil }
         let shortcut = TabControlShortcutSettings.surfaceByNumberShortcut(defaults: defaults)
-        guard flags == shortcut.modifierFlags else { return nil }
         return TabControlShortcutModifier(
             modifierFlags: shortcut.modifierFlags,
             symbol: shortcut.modifierSymbol
@@ -757,7 +2827,7 @@ enum TabControlShortcutHintPolicy {
         keyWindowNumber: Int?,
         defaults: UserDefaults = .standard
     ) -> Bool {
-        hintModifier(for: modifierFlags, defaults: defaults) != nil &&
+        triggerAllowsHintReveal(for: modifierFlags, defaults: defaults) &&
             isCurrentWindow(
                 hostWindowNumber: hostWindowNumber,
                 hostWindowIsKey: hostWindowIsKey,
@@ -786,18 +2856,19 @@ private struct TabBarHostWindowReader: NSViewRepresentable {
 }
 
 @MainActor
-private final class TabControlShortcutKeyMonitor: ObservableObject {
-    @Published private(set) var isShortcutHintVisible = false
-    @Published private(set) var shortcutModifierSymbol = "⌃"
+@Observable
+private final class TabControlShortcutKeyMonitor {
+    private(set) var isShortcutHintVisible = false
+    private(set) var shortcutModifierSymbol = TabControlShortcutHintPolicy.configuredShortcutModifierSymbol()
 
-    private weak var hostWindow: NSWindow?
-    private var hostWindowDidBecomeKeyObserver: NSObjectProtocol?
-    private var hostWindowDidResignKeyObserver: NSObjectProtocol?
-    private var flagsMonitor: Any?
-    private var keyDownMonitor: Any?
-    private var resignObserver: NSObjectProtocol?
-    private var pendingShowWorkItem: DispatchWorkItem?
-    private var pendingModifier: TabControlShortcutModifier?
+    @ObservationIgnored private weak var hostWindow: NSWindow?
+    @ObservationIgnored private var hostWindowDidBecomeKeyObserver: NSObjectProtocol?
+    @ObservationIgnored private var hostWindowDidResignKeyObserver: NSObjectProtocol?
+    @ObservationIgnored private var flagsMonitor: Any?
+    @ObservationIgnored private var keyDownMonitor: Any?
+    @ObservationIgnored private var resignObserver: NSObjectProtocol?
+    @ObservationIgnored private var pendingShowTask: Task<Void, Never>?
+    @ObservationIgnored private var pendingModifier: TabControlShortcutModifier?
 
     func setHostWindow(_ window: NSWindow?) {
         guard hostWindow !== window else { return }
@@ -913,15 +2984,17 @@ private final class TabControlShortcutKeyMonitor: ObservableObject {
     }
 
     private func queueHintShow(for modifier: TabControlShortcutModifier) {
-        if pendingModifier == modifier, pendingShowWorkItem != nil {
+        if pendingModifier == modifier, pendingShowTask != nil {
             return
         }
 
-        pendingShowWorkItem?.cancel()
+        pendingShowTask?.cancel()
 
-        let workItem = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            self.pendingShowWorkItem = nil
+        pendingModifier = modifier
+        pendingShowTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(TabControlShortcutHintPolicy.intentionalHoldDelay))
+            guard !Task.isCancelled, let self else { return }
+            self.pendingShowTask = nil
             self.pendingModifier = nil
             guard TabControlShortcutHintPolicy.shouldShowHints(
                 for: NSEvent.modifierFlags,
@@ -932,22 +3005,19 @@ private final class TabControlShortcutKeyMonitor: ObservableObject {
             ) else { return }
             guard let currentModifier = TabControlShortcutHintPolicy.hintModifier(for: NSEvent.modifierFlags) else { return }
             self.shortcutModifierSymbol = currentModifier.symbol
-            withAnimation(.easeInOut(duration: 0.14)) {
+            withAnimation(TabControlShortcutHintAnimation.visibility) {
                 self.isShortcutHintVisible = true
             }
         }
-
-        pendingModifier = modifier
-        pendingShowWorkItem = workItem
-        DispatchQueue.main.asyncAfter(deadline: .now() + TabControlShortcutHintPolicy.intentionalHoldDelay, execute: workItem)
     }
 
     private func cancelPendingHintShow(resetVisible: Bool) {
-        pendingShowWorkItem?.cancel()
-        pendingShowWorkItem = nil
+        pendingShowTask?.cancel()
+        pendingShowTask = nil
         pendingModifier = nil
         if resetVisible {
-            withAnimation(.easeInOut(duration: 0.14)) {
+            shortcutModifierSymbol = TabControlShortcutHintPolicy.configuredShortcutModifierSymbol()
+            withAnimation(TabControlShortcutHintAnimation.visibility) {
                 isShortcutHintVisible = false
             }
         }
@@ -962,217 +3032,5 @@ private final class TabControlShortcutKeyMonitor: ObservableObject {
             NotificationCenter.default.removeObserver(hostWindowDidResignKeyObserver)
             self.hostWindowDidResignKeyObserver = nil
         }
-    }
-}
-
-
-/// Drop lifecycle state to prevent dropUpdated from re-setting state after performDrop
-enum TabDropLifecycle {
-    case idle
-    case hovering
-}
-
-// MARK: - Tab Drop Delegate
-
-struct TabDropDelegate: DropDelegate {
-    let targetIndex: Int
-    let pane: PaneState
-    let bonsplitController: BonsplitController
-    let controller: SplitViewController
-    @Binding var dropTargetIndex: Int?
-    @Binding var dropLifecycle: TabDropLifecycle
-
-    func performDrop(info: DropInfo) -> Bool {
-        #if DEBUG
-        NSLog("[Bonsplit Drag] performDrop called, targetIndex: \(targetIndex)")
-        #endif
-#if DEBUG
-        dlog("tab.drop pane=\(pane.id.id.uuidString.prefix(5)) targetIndex=\(targetIndex)")
-#endif
-
-        // Ensure all drag/drop side-effects run on the main actor. SwiftUI can call these
-        // callbacks off-main, and SplitViewController is @MainActor.
-        if !Thread.isMainThread {
-            return DispatchQueue.main.sync {
-                performDrop(info: info)
-            }
-        }
-
-        // Read from non-observable drag state — @Observable writes from createItemProvider
-        // may not have propagated yet when performDrop runs.
-        guard let draggedTab = controller.activeDragTab ?? controller.draggingTab,
-              let sourcePaneId = controller.activeDragSourcePaneId ?? controller.dragSourcePaneId else {
-            guard let transfer = decodeTransfer(from: info),
-                  transfer.isFromCurrentProcess else {
-                return false
-            }
-            let request = BonsplitController.ExternalTabDropRequest(
-                tabId: TabID(id: transfer.tab.id),
-                sourcePaneId: PaneID(id: transfer.sourcePaneId),
-                destination: .insert(targetPane: pane.id, targetIndex: targetIndex)
-            )
-            let handled = bonsplitController.onExternalTabDrop?(request) ?? false
-            if handled {
-                dropLifecycle = .idle
-                dropTargetIndex = nil
-            }
-            return handled
-        }
-
-        // Execute synchronously when possible so the dragged tab disappears immediately.
-        let applyMove = {
-            // Ensure the move itself doesn't animate.
-            withTransaction(Transaction(animation: nil)) {
-                if sourcePaneId == pane.id {
-                    guard let sourceIndex = pane.tabs.firstIndex(where: { $0.id == draggedTab.id }) else { return }
-                    // Same-pane no-op: don't mutate the model (and don't show an indicator).
-                    if targetIndex == sourceIndex || targetIndex == sourceIndex + 1 {
-                        return
-                    }
-                    pane.moveTab(from: sourceIndex, to: targetIndex)
-                } else {
-                    _ = bonsplitController.moveTab(
-                        TabID(id: draggedTab.id),
-                        toPane: pane.id,
-                        atIndex: targetIndex
-                    )
-                }
-            }
-        }
-
-        applyMove()
-
-        // Clear visual state immediately to prevent lingering indicators.
-        // Must happen synchronously before returning, not in async callback.
-        // Setting dropLifecycle to idle prevents dropUpdated from re-setting dropTargetIndex.
-        dropLifecycle = .idle
-        dropTargetIndex = nil
-        controller.draggingTab = nil
-        controller.dragSourcePaneId = nil
-        controller.activeDragTab = nil
-        controller.activeDragSourcePaneId = nil
-
-        return true
-    }
-
-    func dropEntered(info: DropInfo) {
-        #if DEBUG
-        NSLog("[Bonsplit Drag] dropEntered at index: \(targetIndex)")
-        dlog(
-            "tab.dropEntered pane=\(pane.id.id.uuidString.prefix(5)) targetIndex=\(targetIndex) " +
-            "hasDrag=\(controller.draggingTab != nil ? 1 : 0) " +
-            "hasActive=\(controller.activeDragTab != nil ? 1 : 0)"
-        )
-        #endif
-        dropLifecycle = .hovering
-        if shouldSuppressIndicatorForNoopSamePaneDrop() {
-            dropTargetIndex = nil
-        } else {
-            dropTargetIndex = targetIndex
-        }
-    }
-
-    func dropExited(info: DropInfo) {
-        #if DEBUG
-        NSLog("[Bonsplit Drag] dropExited from index: \(targetIndex)")
-        dlog("tab.dropExited pane=\(pane.id.id.uuidString.prefix(5)) targetIndex=\(targetIndex)")
-        #endif
-        dropLifecycle = .idle
-        if dropTargetIndex == targetIndex {
-            dropTargetIndex = nil
-        }
-    }
-
-    func dropUpdated(info: DropInfo) -> DropProposal? {
-        // Guard against dropUpdated firing after performDrop/dropExited
-        // This is the key fix for the lingering indicator bug
-        guard dropLifecycle == .hovering else {
-#if DEBUG
-            dlog("tab.dropUpdated.skip pane=\(pane.id.id.uuidString.prefix(5)) targetIndex=\(targetIndex) reason=lifecycle_idle")
-#endif
-            return DropProposal(operation: .move)
-        }
-        // Only update if this is the active target, and suppress same-pane no-op indicators.
-        if shouldSuppressIndicatorForNoopSamePaneDrop() {
-            if dropTargetIndex == targetIndex {
-                dropTargetIndex = nil
-            }
-        } else if dropTargetIndex != targetIndex {
-            dropTargetIndex = targetIndex
-        }
-#if DEBUG
-        dlog(
-            "tab.dropUpdated pane=\(pane.id.id.uuidString.prefix(5)) targetIndex=\(targetIndex) " +
-            "dropTarget=\(dropTargetIndex.map(String.init) ?? "nil")"
-        )
-#endif
-        return DropProposal(operation: .move)
-    }
-
-    func validateDrop(info: DropInfo) -> Bool {
-        // Reject drops on inactive workspaces whose views are kept alive in a ZStack.
-        guard controller.isInteractive else {
-#if DEBUG
-            dlog("tab.validateDrop pane=\(pane.id.id.uuidString.prefix(5)) allowed=0 reason=inactive")
-#endif
-            return false
-        }
-        // The custom UTType alone is sufficient — only Bonsplit tab drags produce it.
-        // Do NOT gate on draggingTab != nil: @Observable changes from createItemProvider
-        // may not have propagated to the drop delegate yet, causing false rejections.
-        let hasType = info.hasItemsConforming(to: [.tabTransfer])
-        guard hasType else { return false }
-
-        // Local drags use in-memory state and are always same-process.
-        if controller.activeDragTab != nil || controller.draggingTab != nil {
-            return true
-        }
-
-        // External drags (another Bonsplit controller) must include a payload from this process.
-        guard let transfer = decodeTransfer(from: info),
-              transfer.isFromCurrentProcess else {
-            return false
-        }
-#if DEBUG
-        let hasDrag = controller.draggingTab != nil
-        let hasActive = controller.activeDragTab != nil
-        dlog(
-            "tab.validateDrop pane=\(pane.id.id.uuidString.prefix(5)) " +
-            "allowed=\(hasType ? 1 : 0) hasDrag=\(hasDrag ? 1 : 0) hasActive=\(hasActive ? 1 : 0)"
-        )
-#endif
-        return true
-    }
-
-    private func shouldSuppressIndicatorForNoopSamePaneDrop() -> Bool {
-        guard let draggedTab = controller.draggingTab,
-              controller.dragSourcePaneId == pane.id,
-              let sourceIndex = pane.tabs.firstIndex(where: { $0.id == draggedTab.id }) else {
-            return false
-        }
-        // Insertion indices are expressed in "original array" coordinates; after removal,
-        // inserting at `sourceIndex` or `sourceIndex + 1` results in no change.
-        return targetIndex == sourceIndex || targetIndex == sourceIndex + 1
-    }
-
-    private func decodeTransfer(from string: String) -> TabTransferData? {
-        guard let data = string.data(using: .utf8),
-              let transfer = try? JSONDecoder().decode(TabTransferData.self, from: data) else {
-            return nil
-        }
-        return transfer
-    }
-
-    private func decodeTransfer(from info: DropInfo) -> TabTransferData? {
-        let pasteboard = NSPasteboard(name: .drag)
-        let type = NSPasteboard.PasteboardType(UTType.tabTransfer.identifier)
-        if let data = pasteboard.data(forType: type),
-           let transfer = try? JSONDecoder().decode(TabTransferData.self, from: data) {
-            return transfer
-        }
-        if let raw = pasteboard.string(forType: type) {
-            return decodeTransfer(from: raw)
-        }
-        return nil
     }
 }

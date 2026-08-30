@@ -7,7 +7,9 @@ struct SplitViewContainer<Content: View, EmptyContent: View>: View {
     let contentBuilder: (TabItem, PaneID) -> Content
     let emptyPaneBuilder: (PaneID) -> EmptyContent
     let appearance: BonsplitConfiguration.Appearance
+    let dividerPositionRange: ClosedRange<CGFloat>
     var showSplitButtons: Bool = true
+    var tabBarVisibility: TabBarVisibility = .always
     var contentViewLifecycle: ContentViewLifecycle = .recreateOnSwitch
     var onGeometryChange: ((_ isDragging: Bool) -> Void)?
     var enableAnimations: Bool = true
@@ -44,7 +46,9 @@ struct SplitViewContainer<Content: View, EmptyContent: View>: View {
             contentBuilder: contentBuilder,
             emptyPaneBuilder: emptyPaneBuilder,
             appearance: appearance,
+            dividerPositionRange: dividerPositionRange,
             showSplitButtons: showSplitButtons,
+            tabBarVisibility: tabBarVisibility,
             contentViewLifecycle: contentViewLifecycle,
             onGeometryChange: onGeometryChange,
             enableAnimations: enableAnimations,
